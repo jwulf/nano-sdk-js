@@ -34,6 +34,57 @@ const client = createCamundaClient({
 });
 ```
 
+## Authentication: static bearer token (`BEARER`)
+
+In addition to the upstream `NONE | OAUTH | BASIC` strategies, this SDK supports
+`CAMUNDA_AUTH_STRATEGY=BEARER`: a static `Authorization: Bearer <token>` header
+sent on **every** request — all REST operations, the `/v2/topology` detection
+probe, and the Falcon WebSocket upgrade. The token is static (no refresh).
+
+| setting                  | description                                                        |
+| ------------------------ | ------------------------------------------------------------------ |
+| `CAMUNDA_AUTH_STRATEGY`  | `BEARER` (also `NONE`, `OAUTH`, `BASIC` as upstream)               |
+| `CAMUNDA_BEARER_TOKEN`   | the token (secret — never logged or included in config dumps)      |
+
+- If `CAMUNDA_AUTH_STRATEGY` is unset and only `CAMUNDA_BEARER_TOKEN` is set (no
+  OAuth client credentials, no Basic username/password), `BEARER` is selected
+  automatically. Existing OAuth/Basic detection keeps precedence.
+- `BEARER` without a token throws a `BearerConfigError` at client construction.
+- A `401`/`403` from the probe or the Falcon upgrade rejects with a
+  `NanoAuthError` instead of silently falling back to REST.
+- In Node the Falcon upgrade uses the `ws` package (the standard `WebSocket`
+  cannot send request headers).
+
+### Connecting to a remote Nano (>= 0.16.0)
+
+Nano 0.16.0 is secure by default: it listens on loopback only, and binding to any
+other address requires `NANOBPM_API_TOKEN`; every non-loopback request must then
+present that token. Server side:
+
+```sh
+NANOBPM_API_TOKEN=change-me nano ...   # bind to a non-loopback address
+```
+
+Client side:
+
+```sh
+export CAMUNDA_REST_ADDRESS=https://nano.example.com
+export CAMUNDA_AUTH_STRATEGY=BEARER
+export CAMUNDA_BEARER_TOKEN=change-me   # same value as NANOBPM_API_TOKEN
+```
+
+or in code:
+
+```ts
+const client = createCamundaClient({
+  config: {
+    CAMUNDA_REST_ADDRESS: "https://nano.example.com",
+    CAMUNDA_AUTH_STRATEGY: "BEARER",
+    CAMUNDA_BEARER_TOKEN: process.env.NANOBPM_API_TOKEN,
+  },
+});
+```
+
 ## Failing fast under backpressure (`submitTimeoutMs`)
 
 On the Falcon protocol, admission backpressure is expressed by the server

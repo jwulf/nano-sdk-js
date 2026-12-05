@@ -6,6 +6,7 @@
 // Mirrors the protocol implemented by the engine (server/src/falcon.rs)
 // and the embedded worker SDK (server/src/console/worker_sdk.ts).
 import { falconUrl } from "./detect.js";
+import { NanoAuthError } from "./auth.js";
 import { getWebSocket } from "./ws.js";
 
 type Json = Record<string, unknown>;
@@ -117,6 +118,8 @@ export class ConnectTimeoutError extends Error {
 
 export class FalconTransport {
   private url: string;
+  /** Extra HTTP headers for the WebSocket upgrade (e.g. Authorization). */
+  private headers: Record<string, string>;
   private ws: WebSocket | null = null;
   private open = false;
   private corr = 0;
@@ -150,8 +153,10 @@ export class FalconTransport {
     path: string,
     defaultSubmitTimeoutMs?: number,
     connectTimeoutMs?: number,
+    headers: Record<string, string> = {},
   ) {
     this.url = falconUrl(restAddress, path);
+    this.headers = headers;
     this.defaultSubmitTimeoutMs =
       defaultSubmitTimeoutMs !== undefined && defaultSubmitTimeoutMs > 0
         ? defaultSubmitTimeoutMs
@@ -256,9 +261,12 @@ export class FalconTransport {
           reject(e);
         }
       };
-      void getWebSocket()
+      const needHeaders = Object.keys(this.headers).length > 0;
+      void getWebSocket(needHeaders)
         .then((WS) => {
-          const ws = new WS(this.url);
+          const ws = needHeaders
+            ? new WS(this.url, undefined, { headers: this.headers })
+            : new WS(this.url);
           this.ws = ws;
           // Arm the handshake deadline now that a socket exists. On expiry,
           // reject this attempt and close the socket; `reachedWelcome` stays
@@ -296,8 +304,17 @@ export class FalconTransport {
             }
             this.handle(f, settleResolve);
           };
-          ws.onerror = () => {
+          ws.onerror = (ev: any) => {
             if (this.ws !== ws) return;
+            // `ws` reports a rejected upgrade as "Unexpected server response: 401".
+            const m = /Unexpected server response: (401|403)/.exec(String(ev?.message ?? ev?.error?.message ?? ""));
+            if (m && !this.open) {
+              settleReject(new NanoAuthError(
+                `Nano gateway rejected the Falcon WebSocket upgrade with ${m[1]}: check CAMUNDA_AUTH_STRATEGY / CAMUNDA_BEARER_TOKEN`,
+                Number(m[1]),
+              ));
+              return;
+            }
             // A pre-`welcome` error means this attempt failed. Once we are open,
             // errors surface via `onclose`, which drives the reconnect instead.
             if (!this.open) settleReject(new Error(`falcon connect failed: ${this.url}`));

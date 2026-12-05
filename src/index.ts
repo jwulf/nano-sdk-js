@@ -12,6 +12,7 @@ import { detectNano, normalizeBase, type NanoInfo } from "./detect.js";
 import { FalconTransport } from "./transport.js";
 import { EmbeddedTransport, type EmbeddedHost } from "./embedded.js";
 import { NanoJobWorker } from "./nanoWorker.js";
+import { resolveBearer, authHeaders, redactToken, NanoAuthError } from "./auth.js";
 import { withRestPollDefault, wrapRestPollDefault } from "./restPollDefault.js";
 
 // Re-export everything else so consumers can swap the import path and nothing
@@ -21,6 +22,7 @@ export { detectNano, type NanoInfo } from "./detect.js";
 export { FalconTransport, MalformedFrameError, SubmissionTimeoutError, ConnectTimeoutError } from "./transport.js";
 export { EmbeddedTransport, type EmbeddedHost, type EmbeddedJob } from "./embedded.js";
 export { NanoJobWorker } from "./nanoWorker.js";
+export { NanoAuthError, BearerConfigError } from "./auth.js";
 
 /** auto: upgrade only on Nano. falcon: force. rest: never upgrade. embedded: in-process μ-nano. */
 export type NanoTransport = "auto" | "falcon" | "rest" | "embedded";
@@ -44,6 +46,14 @@ type AnyOpts = Parameters<typeof createCamundaClientBase>[0] & {
      * Accepts any truthy string (`1`, `true`, `yes`, `on`).
      */
     CAMUNDA_FORCE_REST?: string | boolean | number;
+    /**
+     * Auth strategy. In addition to the upstream NONE | OAUTH | BASIC, this SDK
+     * supports BEARER: a static `Authorization: Bearer <CAMUNDA_BEARER_TOKEN>`
+     * on every REST call, the topology probe and the Falcon upgrade.
+     */
+    CAMUNDA_AUTH_STRATEGY?: "NONE" | "OAUTH" | "BASIC" | "BEARER" | string;
+    /** Static bearer token (secret) for CAMUNDA_AUTH_STRATEGY=BEARER. */
+    CAMUNDA_BEARER_TOKEN?: string;
   };
   /** Embedded (ADR 0005) in-process engine host; required when transport is "embedded". */
   embeddedHost?: EmbeddedHost;
@@ -120,7 +130,9 @@ function baseFrom(restAddress: string): string {
  * CAMUNDA_TRANSPORT config: "auto" | "falcon" | "rest").
  */
 export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCamundaClientBase> {
-  const client = createCamundaClientBase(opts as any);
+  const { token: bearerToken, upstreamOpts } = resolveBearer(opts);
+  const client = createCamundaClientBase(upstreamOpts as any);
+  const headers = authHeaders(bearerToken);
   const mode = resolveMode(opts);
   if (mode === "rest") return wrapRestPollDefault(client);
 
@@ -151,7 +163,7 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
       warnedDead = true;
       // eslint-disable-next-line no-console
       console.warn(
-        `[@nanobpm/sdk] Falcon transport unavailable (${(err as Error)?.message ?? err}); ` +
+        `[@nanobpm/sdk] Falcon transport unavailable (${redactToken(String((err as Error)?.message ?? err), bearerToken)}); ` +
           `falling back to REST. Set CAMUNDA_FORCE_REST=1 to skip Falcon detection.`,
       );
     }
@@ -162,11 +174,11 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
     if (nano === undefined) {
       nano = mode === "falcon"
         ? { engine: "nanobpmn", falconPath: "/falcon" }
-        : await detectNano(base);
+        : await detectNano(base, fetch, headers); // NanoAuthError propagates
     }
     if (!nano) return null;
     if (!transport) {
-      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs);
+      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, headers);
       try {
         // Eagerly open the socket so a proxy-blocked WebSocket surfaces here
         // (single failure) rather than on every request.
@@ -174,6 +186,8 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
         transport = t;
       } catch (e) {
         try { t.close(); } catch { /* ignore */ }
+        // Credentials rejected: surface as an auth error, not "Falcon unavailable".
+        if (e instanceof NanoAuthError) throw e;
         markDead(e);
         return null;
       }
@@ -237,7 +251,13 @@ function wrapClient(
       if (prop === "createJobWorker") {
         return (cfg: any) => {
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
-          void ensure().then(async (t) => {
+          const AUTH_FAILED = Symbol("auth-failed");
+          void ensure().catch((e) => {
+            // eslint-disable-next-line no-console
+            console.error(`[@nanobpm/sdk] job worker could not start: ${(e as Error)?.message ?? e}`);
+            return AUTH_FAILED;
+          }).then(async (t) => {
+            if (t === AUTH_FAILED) return;
             if (!t) { (target as any).createJobWorker(withRestPollDefault(cfg)); return; }
             w.bindTransport(t as any);
             try { await w.start(); }

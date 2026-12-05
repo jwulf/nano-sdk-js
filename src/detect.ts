@@ -2,6 +2,8 @@
 // via a `nano` block carrying `falconPath`. Detecting it lets the SDK
 // upgrade to the Falcon protocol transparently.
 
+import { NanoAuthError } from "./auth.js";
+
 export interface NanoInfo {
   engine: string;
   version?: string;
@@ -22,14 +24,22 @@ export function normalizeBase(url: string): string {
 export async function detectNano(
   restAddress: string,
   fetchImpl: typeof fetch = fetch,
+  headers: Record<string, string> = {},
 ): Promise<NanoInfo | null> {
   const base = normalizeBase(restAddress);
   if (cache.has(base)) return cache.get(base) ?? null;
   let info: NanoInfo | null = null;
   try {
     const res = await fetchImpl(`${base}/v2/topology`, {
-      headers: { accept: "application/json" },
+      headers: { accept: "application/json", ...headers },
     });
+    if (res.status === 401 || res.status === 403) {
+      // Not cached: a credentials problem is not "this is not Nano".
+      throw new NanoAuthError(
+        `Nano gateway rejected the topology probe with ${res.status}: check CAMUNDA_AUTH_STRATEGY / CAMUNDA_BEARER_TOKEN`,
+        res.status,
+      );
+    }
     if (res.ok) {
       const body: any = await res.json().catch(() => ({}));
       const nano = body?.nano;
@@ -41,7 +51,8 @@ export async function detectNano(
         };
       }
     }
-  } catch {
+  } catch (e) {
+    if (e instanceof NanoAuthError) throw e;
     info = null; // unreachable or non-Nano: stay on REST
   }
   cache.set(base, info);
