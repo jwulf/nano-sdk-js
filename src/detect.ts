@@ -27,7 +27,11 @@ export async function detectNano(
   headers: Record<string, string> = {},
 ): Promise<NanoInfo | null> {
   const base = normalizeBase(restAddress);
-  if (cache.has(base)) return cache.get(base) ?? null;
+  // Scope the cache by auth context: an unauthenticated probe's 401 (cached as
+  // null) must not stop a later authenticated client from detecting Nano.
+  const authKey = Object.entries(headers).find(([k]) => k.toLowerCase() === "authorization")?.[1] ?? "";
+  const key = `${base}\u0000${authKey}`;
+  if (cache.has(key)) return cache.get(key) ?? null;
   let info: NanoInfo | null = null;
   try {
     const res = await fetchImpl(`${base}/v2/topology`, {
@@ -59,7 +63,7 @@ export async function detectNano(
     if (e instanceof NanoAuthError) throw e;
     info = null; // unreachable or non-Nano: stay on REST
   }
-  cache.set(base, info);
+  cache.set(key, info);
   return info;
 }
 

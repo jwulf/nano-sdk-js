@@ -204,6 +204,25 @@ describe("BEARER on the wire", () => {
     await expect(detectNano(gw.restAddress, fetch, {})).resolves.toBeNull();
   });
 
+  it("an unauthenticated probe's cached null does not block a later BEARER client", async () => {
+    gw = await startGateway(TOKEN);
+    const { detectNano } = await import("../src/detect.js");
+    await expect(detectNano(gw.restAddress, fetch, {})).resolves.toBeNull();
+    await expect(
+      detectNano(gw.restAddress, fetch, { Authorization: `Bearer ${TOKEN}` }),
+    ).resolves.toMatchObject({ falconPath: "/falcon" });
+  });
+
+  it("a 401 on an unauthenticated Falcon upgrade is a plain connect failure, not an auth error", async () => {
+    gw = await startGateway(TOKEN);
+    const { FalconTransport } = await import("../src/transport.js");
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { "x-trace": "1" });
+    const err = await t.connect().catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(NanoAuthError);
+    t.close();
+  });
+
   it("a rejected token on background reconnect is terminal and observable", async () => {
     gw = await startGateway(TOKEN);
     const { FalconTransport } = await import("../src/transport.js");

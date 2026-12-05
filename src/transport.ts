@@ -312,7 +312,10 @@ export class FalconTransport {
             if (this.ws !== ws) return;
             // `ws` reports a rejected upgrade as "Unexpected server response: 401".
             const m = /Unexpected server response: (401|403)/.exec(String(ev?.message ?? ev?.error?.message ?? ""));
-            if (m && !this.open) {
+            // Only a credentials failure when *we* sent Authorization (BEARER); for
+            // unauthenticated clients a 401/403 upgrade keeps the REST fallback.
+            const sentAuth = Object.keys(this.headers).some((k) => k.toLowerCase() === "authorization");
+            if (m && sentAuth && !this.open) {
               settleReject(new NanoAuthError(
                 `Nano gateway rejected the Falcon WebSocket upgrade with ${m[1]}: check CAMUNDA_AUTH_STRATEGY / CAMUNDA_BEARER_TOKEN`,
                 Number(m[1]),
