@@ -72,6 +72,13 @@ export class NanoJobWorker {
     this.stopped = false;
     this.startRequested = true;
     if (this.transport === null) return; // deferred until bindTransport()
+    // A transport whose reconnect hit a terminal auth failure is closed for
+    // good: a (re)start must reject, not resolve from a stale subscription.
+    const authErr = this.transport.terminalAuthError;
+    if (authErr) {
+      this.subscribePromise = null;
+      throw authErr;
+    }
     await this.subscribe();
   }
 

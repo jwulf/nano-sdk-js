@@ -192,6 +192,11 @@ export class FalconTransport {
     if (this.ws && this.open) this.ws.send(JSON.stringify(frame));
   }
 
+  /** Terminal auth failure from the reconnect loop, if any. */
+  get terminalAuthError(): NanoAuthError | null {
+    return this.authError;
+  }
+
   async connect(): Promise<void> {
     if (this.authError) throw this.authError;
     if (this.closed) throw new Error(`falcon closed: ${this.url}`);

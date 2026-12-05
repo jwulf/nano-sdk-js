@@ -247,4 +247,40 @@ describe("BEARER on the wire", () => {
     await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
     err.mockRestore();
   });
+  it("a worker restart after a terminal reconnect auth failure rejects start()", async () => {
+    gw = await startGateway(TOKEN);
+    const { FalconTransport } = await import("../src/transport.js");
+    const { NanoJobWorker } = await import("../src/nanoWorker.js");
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: `Bearer ${TOKEN}` });
+    const w = new NanoJobWorker(t, { jobType: "j", jobHandler: async () => undefined as any, autoStart: false });
+    await w.start();
+    gw.setToken("rotated");
+    gw.dropClients();
+    await vi.waitFor(() => expect(t.terminalAuthError).toBeInstanceOf(NanoAuthError));
+    // Without stop(): the stale resolved subscription must not mask the failure.
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    // stop() + start(): also rejects.
+    w.stop();
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    t.close();
+  });
+
+  it("a worker on a transport already auth-failed rejects start() instead of falling back to REST", async () => {
+    gw = await startGateway(TOKEN);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    client = createCamundaClient({
+      config: { CAMUNDA_AUTH_STRATEGY: "BEARER", CAMUNDA_BEARER_TOKEN: TOKEN, CAMUNDA_REST_ADDRESS: gw.restAddress },
+    });
+    await client.createProcessInstance({ processDefinitionId: "p" } as any);
+    gw.setToken("rotated");
+    gw.dropClients();
+    await new Promise((r) => setTimeout(r, 300));
+    const w: any = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined } as any);
+    await vi.waitFor(() => expect(err).toHaveBeenCalled());
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes("falling back to REST job worker"))).toBe(false);
+    err.mockRestore();
+    warn.mockRestore();
+  });
 });

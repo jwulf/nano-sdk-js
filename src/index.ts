@@ -27,8 +27,14 @@ export { NanoAuthError, BearerConfigError } from "./auth.js";
 /** auto: upgrade only on Nano. falcon: force. rest: never upgrade. embedded: in-process μ-nano. */
 export type NanoTransport = "auto" | "falcon" | "rest" | "embedded";
 
-type AnyOpts = Parameters<typeof createCamundaClientBase>[0] & {
-  config?: Record<string, unknown> & {
+type UpstreamOpts = NonNullable<Parameters<typeof createCamundaClientBase>[0]>;
+type UpstreamConfig = NonNullable<UpstreamOpts extends { config?: infer C } ? C : never>;
+
+// `config` is re-declared (not intersected) so CAMUNDA_AUTH_STRATEGY can be
+// widened to include BEARER: an intersection with the upstream union would
+// narrow it back to NONE | OAUTH | BASIC and reject "BEARER" at compile time.
+type AnyOpts = Omit<UpstreamOpts, "config"> & {
+  config?: Omit<UpstreamConfig, "CAMUNDA_AUTH_STRATEGY"> & Record<string, unknown> & {
     CAMUNDA_TRANSPORT?: NanoTransport;
     CAMUNDA_REST_ADDRESS?: string;
     CAMUNDA_NANO_SUBMIT_TIMEOUT_MS?: string | number;
@@ -264,6 +270,15 @@ function wrapClient(
             w.bindTransport(t as any);
             try { await w.start(); }
             catch (e) {
+              // Credentials rejected (e.g. a terminal reconnect auth failure on a
+              // shared transport): surface it via start(), never mask it with a
+              // silent REST fallback that would also be rejected.
+              if (e instanceof NanoAuthError) {
+                w.failInit(e);
+                // eslint-disable-next-line no-console
+                console.error(`[@nanobpm/sdk] job worker could not start: ${e.message}`);
+                return;
+              }
               // eslint-disable-next-line no-console
               console.warn(
                 `[@nanobpm/sdk] Falcon subscribe failed (${(e as Error)?.message ?? e}); ` +
