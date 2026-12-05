@@ -33,7 +33,11 @@ export async function detectNano(
     const res = await fetchImpl(`${base}/v2/topology`, {
       headers: { accept: "application/json", ...headers },
     });
-    if (res.status === 401 || res.status === 403) {
+    // Only an auth error when *we* sent credentials (BEARER). For NONE/OAUTH/BASIC
+    // the probe is unauthenticated, so a 401/403 from a protected stock gateway
+    // just means "not detectably Nano": stay on the upstream (authenticated) REST.
+    const sentAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+    if (sentAuth && (res.status === 401 || res.status === 403)) {
       // Not cached: a credentials problem is not "this is not Nano".
       throw new NanoAuthError(
         `Nano gateway rejected the topology probe with ${res.status}: check CAMUNDA_AUTH_STRATEGY / CAMUNDA_BEARER_TOKEN`,

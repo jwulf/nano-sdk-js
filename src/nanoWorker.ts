@@ -29,6 +29,8 @@ export class NanoJobWorker {
    * null on failure (so a later start() can retry) and on stop().
    */
   private subscribePromise: Promise<void> | null = null;
+  /** Terminal initialization failure (e.g. NanoAuthError); start() rejects with it. */
+  private initError: unknown = null;
   readonly jobType: string;
   readonly name: string;
 
@@ -60,7 +62,13 @@ export class NanoJobWorker {
    * - Duplicate calls (e.g. proxy self-start plus an eager caller start) result
    *   in a single subscription.
    */
+  /** Record a terminal initialization failure so start() rejects with it. */
+  failInit(err: unknown): void {
+    this.initError = err;
+  }
+
   async start(): Promise<void> {
+    if (this.initError) throw this.initError;
     this.stopped = false;
     this.startRequested = true;
     if (this.transport === null) return; // deferred until bindTransport()

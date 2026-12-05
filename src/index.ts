@@ -253,6 +253,8 @@ function wrapClient(
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
           const AUTH_FAILED = Symbol("auth-failed");
           void ensure().catch((e) => {
+            // Make the failure observable through the worker API: start() rejects.
+            w.failInit(e);
             // eslint-disable-next-line no-console
             console.error(`[@nanobpm/sdk] job worker could not start: ${(e as Error)?.message ?? e}`);
             return AUTH_FAILED;

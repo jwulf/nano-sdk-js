@@ -22,11 +22,14 @@ interface Seen {
 function startGateway(requiredToken: string): Promise<{
   restAddress: string;
   seen: Seen[];
+  setToken: (t: string) => void;
+  dropClients: () => void;
   close: () => Promise<void>;
 }> {
   return new Promise((resolve) => {
     const seen: Seen[] = [];
-    const ok = (req: IncomingMessage) => req.headers.authorization === `Bearer ${requiredToken}`;
+    let current = requiredToken;
+    const ok = (req: IncomingMessage) => req.headers.authorization === `Bearer ${current}`;
     const http: Server = createServer((req, res) => {
       seen.push({ path: req.url ?? "", auth: req.headers.authorization, upgrade: false });
       if (!ok(req)) {
@@ -67,6 +70,8 @@ function startGateway(requiredToken: string): Promise<{
       resolve({
         restAddress: `http://127.0.0.1:${port}`,
         seen,
+        setToken: (t: string) => { current = t; },
+        dropClients: () => { for (const c of wss.clients) c.terminate(); },
         close: () =>
           new Promise<void>((done) => {
             for (const c of wss.clients) c.terminate();
@@ -191,5 +196,36 @@ describe("BEARER on the wire", () => {
     const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: "Bearer wrong" });
     await expect(t.connect()).rejects.toBeInstanceOf(NanoAuthError);
     t.close();
+  });
+
+  it("a 401 on an unauthenticated probe (OAUTH/BASIC/NONE) stays on REST, not an auth error", async () => {
+    gw = await startGateway(TOKEN);
+    const { detectNano } = await import("../src/detect.js");
+    await expect(detectNano(gw.restAddress, fetch, {})).resolves.toBeNull();
+  });
+
+  it("a rejected token on background reconnect is terminal and observable", async () => {
+    gw = await startGateway(TOKEN);
+    const { FalconTransport } = await import("../src/transport.js");
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: `Bearer ${TOKEN}` });
+    await t.connect();
+    gw.setToken("rotated");
+    gw.dropClients();
+    await new Promise((r) => setTimeout(r, 50));
+    await expect(t.connect()).rejects.toBeInstanceOf(NanoAuthError);
+    await expect(t.connect()).rejects.toBeInstanceOf(NanoAuthError);
+    t.close();
+  });
+
+  it("a worker whose initialization hits an auth error rejects start()", async () => {
+    gw = await startGateway(TOKEN);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    client = createCamundaClient({
+      config: { CAMUNDA_AUTH_STRATEGY: "BEARER", CAMUNDA_BEARER_TOKEN: "wrong", CAMUNDA_REST_ADDRESS: gw.restAddress },
+    });
+    const w: any = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined } as any);
+    await vi.waitFor(() => expect(err).toHaveBeenCalled());
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    err.mockRestore();
   });
 });

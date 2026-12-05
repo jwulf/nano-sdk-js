@@ -131,6 +131,8 @@ export class FalconTransport {
   private closed = false;
   /** True while the background reconnect loop is running (prevents overlap). */
   private reconnecting = false;
+  /** Terminal auth failure seen by the background reconnect loop (token revoked/rotated). */
+  private authError: NanoAuthError | null = null;
   private defaultSubmitTimeoutMs?: number;
   /**
    * Client-side bound (ms) on the Falcon handshake: how long a freshly-opened
@@ -191,6 +193,7 @@ export class FalconTransport {
   }
 
   async connect(): Promise<void> {
+    if (this.authError) throw this.authError;
     if (this.closed) throw new Error(`falcon closed: ${this.url}`);
     if (this.open) return;
     if (this.connectPromise) {
@@ -199,6 +202,7 @@ export class FalconTransport {
       // exits because close() was called, so callers must not proceed (e.g. into
       // acquireCredit) against a transport that never came back up.
       await this.connectPromise;
+      if (this.authError) throw this.authError;
       if (!this.open) throw new Error(`falcon not connected (closed or unavailable): ${this.url}`);
       return;
     }
@@ -389,7 +393,15 @@ export class FalconTransport {
       if (this.closed || this.open) break;
       try {
         await this.openSocket();
-      } catch {
+      } catch (e) {
+        if (e instanceof NanoAuthError) {
+          // Credentials rejected (token revoked/rotated): retrying cannot help.
+          // Make it terminal so waiting and later calls reject with it instead of
+          // hanging on the shared connect promise.
+          this.authError = e;
+          this.close();
+          break;
+        }
         // Transient (engine still down): back off and retry. Swallowed on purpose.
         continue;
       }
