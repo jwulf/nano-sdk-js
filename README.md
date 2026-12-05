@@ -62,7 +62,8 @@ other address requires `NANOBPM_API_TOKEN`; every non-loopback request must then
 present that token. Server side:
 
 ```sh
-NANOBPM_API_TOKEN=change-me nano ...   # bind to a non-loopback address
+export NANOBPM_API_TOKEN="$(openssl rand -hex 32)"   # long random secret; short tokens are rejected at startup
+nano ...                                              # bind to a non-loopback address
 ```
 
 Client side:
@@ -70,7 +71,7 @@ Client side:
 ```sh
 export CAMUNDA_REST_ADDRESS=https://nano.example.com
 export CAMUNDA_AUTH_STRATEGY=BEARER
-export CAMUNDA_BEARER_TOKEN=change-me   # same value as NANOBPM_API_TOKEN
+export CAMUNDA_BEARER_TOKEN="<the same value as NANOBPM_API_TOKEN>"
 ```
 
 or in code:
