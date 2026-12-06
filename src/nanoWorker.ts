@@ -19,6 +19,8 @@ export class NanoJobWorker {
   private transport: FalconTransport | null;
   private cfg: NanoJobWorkerConfig;
   private credits: number;
+  /** Jobs received and not yet settled (handler running or command awaiting ack). */
+  private inFlight = 0;
   private stopped = false;
   /** A start() was requested while transport was still null; replay it on bind. */
   private startRequested = false;
@@ -92,6 +94,7 @@ export class NanoJobWorker {
         jobType: this.jobType,
         worker: this.name,
         credits: this.credits,
+        availableCredits: () => this.credits - this.inFlight,
         timeoutMs: this.cfg.jobTimeoutMs ?? 60_000,
         fetchVariables: this.cfg.fetchVariables ?? null,
         onJob: (raw) => void this.dispatch(raw),
@@ -106,50 +109,75 @@ export class NanoJobWorker {
     return this.subscribePromise;
   }
 
+  /**
+   * Free one job slot: decrement the in-flight count and return the credit to
+   * the server. Called exactly once per job, and only after its command has
+   * settled (acked, finally rejected, or outcome unknown) — never on send — so
+   * in-flight jobs plus unacknowledged commands stay bounded by maxParallelJobs.
+   */
+  private release(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    this.transport?.grantCredits(this.jobType, 1);
+  }
+
   private enrich(raw: JobFrame) {
-    let acted = false;
-    const ack = (replenish = true) => {
-      if (!acted) {
-        acted = true;
-        if (replenish) this.transport?.grantCredits(this.jobType, 1);
-      }
+    // A job takes exactly one action; the first one owns the slot.
+    let acted: Promise<void> | null = null;
+    const act = (run: () => Promise<void> | void): Promise<typeof JobActionReceipt> => {
+      if (acted) return acted.then(() => JobActionReceipt);
+      const p = (async () => {
+        try {
+          await run();
+        } finally {
+          this.release();
+        }
+      })();
+      acted = p;
+      return p.then(() => JobActionReceipt);
     };
-    return {
+    const job = {
       ...raw,
-      complete: async (variables: Record<string, unknown> = {}) => {
-        this.transport?.completeJob(raw.jobKey, variables);
-        ack();
-        return JobActionReceipt;
-      },
-      fail: async (reason: { errorMessage?: string; retries?: number } = {}) => {
-        this.transport?.failJob(raw.jobKey, reason.retries, reason.errorMessage);
-        ack();
-        return JobActionReceipt;
-      },
-      error: async (e: { errorCode: string; errorMessage?: string }) => {
-        this.transport?.throwError(raw.jobKey, e.errorCode, e.errorMessage);
-        ack();
-        return JobActionReceipt;
-      },
-      ignore: async () => {
-        ack();
-        return JobActionReceipt;
-      },
+      complete: (variables: Record<string, unknown> = {}) =>
+        act(() => this.transport?.completeJob(raw.jobKey, variables)),
+      fail: (reason: { errorMessage?: string; retries?: number } = {}) =>
+        act(() => this.transport?.failJob(raw.jobKey, reason.retries, reason.errorMessage)),
+      error: (e: { errorCode: string; errorMessage?: string }) =>
+        act(() => this.transport?.throwError(raw.jobKey, e.errorCode, e.errorMessage)),
+      ignore: () => act(() => undefined),
     };
+    return { job, hasActed: () => acted !== null, settled: () => acted };
   }
 
   private async dispatch(raw: JobFrame): Promise<void> {
     if (this.stopped) return;
-    const job = this.enrich(raw);
+    this.inFlight += 1;
+    const { job, hasActed, settled } = this.enrich(raw);
     try {
       await this.cfg.jobHandler(job);
     } catch (err) {
-      try {
-        this.transport?.failJob(raw.jobKey, 0, String(err));
-      } finally {
-        this.transport?.grantCredits(this.jobType, 1);
+      if (!hasActed()) {
+        // Handler threw before acting: fail the job (acked like any command).
+        const retries = typeof raw.retries === "number" ? Math.max(0, raw.retries - 1) : 0;
+        await job.fail({ retries, errorMessage: String((err as Error)?.message ?? err) }).catch((e) => {
+          // eslint-disable-next-line no-console
+          console.error(`[@nanobpm/sdk] failJob for ${raw.jobKey} did not succeed:`, e);
+        });
+        return;
       }
+      // eslint-disable-next-line no-console
+      console.error(`[@nanobpm/sdk] job handler for ${raw.jobKey} threw:`, err);
     }
+    if (!hasActed()) {
+      // Handler returned without acting: free the slot so the worker keeps draining.
+      await job.ignore();
+      return;
+    }
+    // Make sure the slot is only released after the ack, and never leak an
+    // unhandled rejection when the handler didn't await its own command.
+    await settled()?.catch((e) => {
+      // eslint-disable-next-line no-console
+      console.error(`[@nanobpm/sdk] job command for ${raw.jobKey} did not succeed:`, e);
+    });
   }
 
   stop(): void {

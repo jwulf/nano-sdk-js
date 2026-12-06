@@ -9,7 +9,7 @@ import {
   createCamundaClient as createCamundaClientBase,
 } from "@camunda8/orchestration-cluster-api";
 import { detectNano, normalizeBase, type NanoInfo } from "./detect.js";
-import { FalconTransport } from "./transport.js";
+import { FalconTransport, DEFAULT_JOB_COMMAND_RETRY, type JobCommandRetryPolicy } from "./transport.js";
 import { EmbeddedTransport, type EmbeddedHost } from "./embedded.js";
 import { NanoJobWorker } from "./nanoWorker.js";
 import { resolveBearer, authHeaders, redactToken, NanoAuthError } from "./auth.js";
@@ -19,7 +19,14 @@ import { withRestPollDefault, wrapRestPollDefault } from "./restPollDefault.js";
 // breaks.
 export * from "@camunda8/orchestration-cluster-api";
 export { detectNano, type NanoInfo } from "./detect.js";
-export { FalconTransport, MalformedFrameError, SubmissionTimeoutError, ConnectTimeoutError } from "./transport.js";
+export {
+  FalconTransport,
+  MalformedFrameError,
+  SubmissionTimeoutError,
+  ConnectTimeoutError,
+  JobCommandError,
+  JobCommandOutcomeUnknownError,
+} from "./transport.js";
 export { EmbeddedTransport, type EmbeddedHost, type EmbeddedJob } from "./embedded.js";
 export { NanoJobWorker } from "./nanoWorker.js";
 export { NanoAuthError, BearerConfigError } from "./auth.js";
@@ -128,6 +135,28 @@ function resolveConnectTimeoutMs(opts?: AnyOpts): number | undefined {
   return n;
 }
 
+/** Read a positive integer config value from opts.config or the env. */
+function resolvePositiveInt(opts: AnyOpts | undefined, key: string): number | undefined {
+  const raw =
+    (opts?.config?.[key] as string | number | undefined) ??
+    (typeof process !== "undefined" ? process.env?.[key] : undefined);
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const n = typeof raw === "string" ? Number(raw) : raw;
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * Job-command retry policy for Falcon complete/fail/throwError, from the same
+ * CAMUNDA_SDK_HTTP_RETRY_* settings the REST path uses.
+ */
+function resolveRetryPolicy(opts?: AnyOpts): JobCommandRetryPolicy {
+  return {
+    maxAttempts: resolvePositiveInt(opts, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS") ?? DEFAULT_JOB_COMMAND_RETRY.maxAttempts,
+    baseDelayMs: resolvePositiveInt(opts, "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS") ?? DEFAULT_JOB_COMMAND_RETRY.baseDelayMs,
+    maxDelayMs: resolvePositiveInt(opts, "CAMUNDA_SDK_HTTP_RETRY_MAX_DELAY_MS") ?? DEFAULT_JOB_COMMAND_RETRY.maxDelayMs,
+  };
+}
+
 /** restAddress is normalized by the SDK to end with /v2; strip it for base. */
 function baseFrom(restAddress: string): string {
   return normalizeBase(restAddress).replace(/\/v2$/, "");
@@ -158,6 +187,9 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
   const base = baseFrom(restAddress);
   const submitTimeoutMs = resolveSubmitTimeoutMs(opts);
   const connectTimeoutMs = resolveConnectTimeoutMs(opts);
+  // Bound on a Falcon job command's commandResult ack (outcome unknown after).
+  const commandTimeoutMs = resolvePositiveInt(opts, "CAMUNDA_NANO_COMMAND_TIMEOUT_MS");
+  const retryPolicy = resolveRetryPolicy(opts);
 
   let transport: FalconTransport | null = null;
   let nano: NanoInfo | null | undefined; // undefined = not yet probed
@@ -188,7 +220,7 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
     }
     if (!nano) return null;
     if (!transport) {
-      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, headers);
+      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, commandTimeoutMs, retryPolicy, headers);
       try {
         // Eagerly open the socket so a proxy-blocked WebSocket surfaces here
         // (single failure) rather than on every request.

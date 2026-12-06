@@ -1,0 +1,253 @@
+// Issue #16: Falcon job commands (complete/fail/throwError) must settle on Nano's
+// correlated `commandResult` ack — not on send. Integration tests against an
+// in-process fake Falcon gateway that honours job credits and holds acks.
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
+
+import { NanoJobWorker } from "../src/nanoWorker.js";
+import {
+  FalconTransport,
+  JobCommandError,
+  JobCommandOutcomeUnknownError,
+  isRetryableCommandStatus,
+} from "../src/transport.js";
+
+type Frame = Record<string, any>;
+
+interface FakeGateway {
+  restAddress: string;
+  /** Job commands received and not yet acked. */
+  commands: Frame[];
+  /** Max (jobs pushed - credits... ) i.e. outstanding jobs held by the client. */
+  outstanding: () => number;
+  maxOutstanding: () => number;
+  /** Ack a held command (removes it from `commands`). */
+  ack: (c: Frame, status?: number, body?: unknown) => void;
+  /** Drop every client socket (link loss). */
+  dropLinks: () => void;
+  close: () => Promise<void>;
+}
+
+/** A gateway with `totalJobs` jobs of type "t" that pushes while the client has credits. */
+function startGateway(totalJobs: number): Promise<FakeGateway> {
+  return new Promise((resolve) => {
+    const http: Server = createServer();
+    const wss = new WebSocketServer({ server: http });
+    const sockets: WebSocket[] = [];
+    const commands: Frame[] = [];
+    let nextJob = 1;
+    let credits = 0;
+    let outstanding = 0;
+    let maxOutstanding = 0;
+    let current: WebSocket | null = null;
+    const pump = () => {
+      while (current && credits > 0 && nextJob <= totalJobs) {
+        credits -= 1;
+        outstanding += 1;
+        maxOutstanding = Math.max(maxOutstanding, outstanding);
+        current.send(
+          JSON.stringify({ type: "job", job: { type: "t", jobKey: String(nextJob++), processInstanceKey: "1", retries: 3 } }),
+        );
+      }
+    };
+    wss.on("connection", (ws) => {
+      sockets.push(ws);
+      current = ws;
+      ws.send(JSON.stringify({ type: "welcome", submissionCredits: 8, heartbeatMs: 0 }));
+      ws.on("message", (data) => {
+        const f = JSON.parse(data.toString()) as Frame;
+        if (f.type === "subscribe") {
+          credits = f.jobCredits;
+          pump();
+        } else if (f.type === "jobCredits") {
+          credits += f.n;
+          pump();
+        } else if (["completeJob", "failJob", "throwError"].includes(f.type)) {
+          commands.push({ ...f, ws });
+        }
+      });
+    });
+    http.listen(0, "127.0.0.1", () => {
+      const { port } = http.address() as AddressInfo;
+      resolve({
+        restAddress: `http://127.0.0.1:${port}`,
+        commands,
+        outstanding: () => outstanding,
+        maxOutstanding: () => maxOutstanding,
+        ack: (c, status = 204, body = null) => {
+          commands.splice(commands.indexOf(c), 1);
+          if (status >= 200 && status < 300) outstanding -= 1;
+          (c.ws as WebSocket).send(JSON.stringify({ type: "commandResult", corr: c.corr, status, body }));
+        },
+        dropLinks: () => {
+          current = null;
+          for (const s of sockets) s.terminate();
+        },
+        close: () =>
+          new Promise<void>((done) => {
+            for (const s of sockets) s.terminate();
+            wss.close(() => http.close(() => done()));
+          }),
+      });
+    });
+  });
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+async function waitFor(p: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!p()) {
+    if (Date.now() > deadline) throw new Error("waitFor timed out");
+    await sleep(10);
+  }
+}
+
+describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
+  let gw: FakeGateway | undefined;
+  let t: FalconTransport | undefined;
+  let w: NanoJobWorker | undefined;
+
+  afterEach(async () => {
+    w?.stop();
+    t?.close();
+    if (gw) await gw.close();
+    gw = t = w = undefined;
+  });
+
+  it("bounds in-flight jobs + unacked commands by maxParallelJobs while acks are delayed", async () => {
+    gw = await startGateway(20);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    const results: Promise<unknown>[] = [];
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 3,
+      jobHandler: (job: any) => {
+        const p = job.complete({});
+        results.push(p);
+        return p;
+      },
+    });
+    await waitFor(() => gw!.commands.length === 3);
+    // Acks are withheld: no further job may be pushed.
+    await sleep(100);
+    expect(gw.commands.length).toBe(3);
+    expect(gw.maxOutstanding()).toBe(3);
+    // Unique non-zero corrs.
+    const corrs = gw.commands.map((c) => c.corr);
+    expect(new Set(corrs).size).toBe(3);
+    expect(corrs.every((c) => typeof c === "number" && c > 0)).toBe(true);
+    // Drain all 20 one ack at a time; never more than 3 outstanding.
+    let acked = 0;
+    while (acked < 20) {
+      await waitFor(() => gw!.commands.length > 0);
+      gw.ack(gw.commands[0]!);
+      acked += 1;
+    }
+    await Promise.all(results);
+    expect(gw.maxOutstanding()).toBe(3);
+  });
+
+  it("resolves complete() only after the ack arrives", async () => {
+    gw = await startGateway(1);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    let settled = false;
+    let done!: Promise<unknown>;
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: (job: any) => {
+        done = job.complete({ a: 1 }).then((r: unknown) => {
+          settled = true;
+          return r;
+        });
+        return done;
+      },
+    });
+    await waitFor(() => gw!.commands.length === 1);
+    await sleep(50);
+    expect(settled).toBe(false);
+    gw.ack(gw.commands[0]!);
+    await done;
+    expect(settled).toBe(true);
+  });
+
+  it("attributes a rejected ack to its job and applies the retry rule", async () => {
+    gw = await startGateway(1);
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+    });
+    let outcome: unknown;
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: (job: any) => job.complete({}).catch((e: unknown) => ((outcome = e), job)),
+    });
+    // Backpressure 503 is retried with the same jobKey and a fresh corr.
+    await waitFor(() => gw!.commands.length === 1);
+    const first = gw.commands[0]!;
+    gw.ack(first, 503, { title: "RESOURCE_EXHAUSTED" });
+    await waitFor(() => gw!.commands.length === 1);
+    const second = gw.commands[0]!;
+    expect(second.jobKey).toBe(first.jobKey);
+    expect(second.corr).not.toBe(first.corr);
+    // A 404 is final: surfaced for that job, not retried.
+    gw.ack(second, 404, { title: "NOT_FOUND" });
+    await waitFor(() => outcome !== undefined);
+    expect(outcome).toBeInstanceOf(JobCommandError);
+    expect((outcome as JobCommandError).jobKey).toBe("1");
+    expect((outcome as JobCommandError).status).toBe(404);
+    await sleep(30);
+    expect(gw.commands.length).toBe(0);
+  });
+
+  it("reports an unknown outcome, not success, when the link drops with acks pending", async () => {
+    gw = await startGateway(2);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    const outcomes: unknown[] = [];
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 2,
+      jobHandler: (job: any) =>
+        job.complete({}).then(
+          () => outcomes.push("ok"),
+          (e: unknown) => outcomes.push(e),
+        ),
+    });
+    await waitFor(() => gw!.commands.length === 2);
+    gw.dropLinks();
+    await waitFor(() => outcomes.length === 2);
+    for (const o of outcomes) {
+      expect(o).toBeInstanceOf(JobCommandOutcomeUnknownError);
+      expect((o as JobCommandOutcomeUnknownError).reason).toBe("link-lost");
+    }
+  });
+
+  it("reports an unknown outcome when the ack times out", async () => {
+    gw = await startGateway(1);
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, 50);
+    let outcome: unknown;
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: (job: any) => job.complete({}).catch((e: unknown) => ((outcome = e), job)),
+    });
+    await waitFor(() => outcome !== undefined);
+    expect(outcome).toBeInstanceOf(JobCommandOutcomeUnknownError);
+    expect((outcome as JobCommandOutcomeUnknownError).reason).toBe("timeout");
+  });
+
+  it("classifies statuses like the REST retry rule", () => {
+    expect(isRetryableCommandStatus(429, null)).toBe(true);
+    expect(isRetryableCommandStatus(503, { title: "RESOURCE_EXHAUSTED" })).toBe(true);
+    expect(isRetryableCommandStatus(503, { title: "OTHER" })).toBe(false);
+    expect(isRetryableCommandStatus(500, { detail: "x RESOURCE_EXHAUSTED y" })).toBe(true);
+    expect(isRetryableCommandStatus(500, {})).toBe(false);
+    expect(isRetryableCommandStatus(404, {})).toBe(false);
+    expect(isRetryableCommandStatus(409, {})).toBe(false);
+  });
+});

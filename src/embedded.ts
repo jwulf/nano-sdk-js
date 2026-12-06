@@ -66,9 +66,9 @@ export class EmbeddedTransport {
   }
   unsubscribe(jobType: string): void { this.subs.delete(jobType); }
 
-  completeJob(jobKey: string, variables?: Record<string, unknown>): void { void this.host.completeJob(jobKey, variables); }
-  failJob(jobKey: string, retries?: number, errorMessage?: string): void { void this.host.failJob(jobKey, retries ?? 0, errorMessage); }
-  throwError(jobKey: string, _errorCode: string, errorMessage?: string): void { void this.host.failJob(jobKey, 0, errorMessage); }
+  completeJob(jobKey: string, variables?: Record<string, unknown>): Promise<void> { return this.host.completeJob(jobKey, variables); }
+  failJob(jobKey: string, retries?: number, errorMessage?: string): Promise<void> { return this.host.failJob(jobKey, retries ?? 0, errorMessage); }
+  throwError(jobKey: string, _errorCode: string, errorMessage?: string): Promise<void> { return this.host.failJob(jobKey, 0, errorMessage); }
   grantCredits(jobType: string, n: number): void { const s = this.subs.get(jobType); if (s) s.credits += n; }
 
   private pump(): void {

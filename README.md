@@ -136,6 +136,22 @@ balancers / WAFs. The SDK degrades to REST gracefully in every such case:
   `createProcessInstance` retries once over REST; job workers fall back to a REST
   worker.
 
+### Job command acknowledgement
+
+Over Falcon, `job.complete()` / `job.fail()` / `job.error()` resolve only when
+Nano acknowledges the command with its correlated `commandResult` — the same
+point at which the REST path's HTTP response arrives. The job's slot (and its
+credit back to the server) is freed only then, so jobs in flight plus
+unacknowledged commands never exceed `maxParallelJobs`.
+
+- A non-2xx result follows the SDK's job-command retry rule (429 and
+  `RESOURCE_EXHAUSTED` backpressure are retried with backoff, per
+  `CAMUNDA_SDK_HTTP_RETRY_*`); otherwise the promise rejects with
+  `JobCommandError` (carrying `jobKey`, `status`, `body`).
+- If the link drops before the ack, or no ack arrives within
+  `CAMUNDA_NANO_COMMAND_TIMEOUT_MS` (default `30000` ms), the promise rejects
+  with `JobCommandOutcomeUnknownError` — never success.
+
 To skip Falcon detection entirely (no topology probe, no socket), set the escape
 hatch `CAMUNDA_FORCE_REST=1` (or `CAMUNDA_TRANSPORT=rest`):
 

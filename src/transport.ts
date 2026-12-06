@@ -60,6 +60,13 @@ export interface Subscription {
   credits: number;
   timeoutMs: number;
   fetchVariables: string[] | null;
+  /**
+   * Credits to (re)subscribe with — the free slots right now (max parallel jobs
+   * minus jobs in flight or awaiting a command ack). Used on reconnect so the
+   * server never sees more demand than the worker can actually hold.
+   * Falls back to `credits` when absent.
+   */
+  availableCredits?: () => number;
   onJob: (job: JobFrame) => void;
 }
 
@@ -116,6 +123,66 @@ export class ConnectTimeoutError extends Error {
   }
 }
 
+/**
+ * A Falcon job command (completeJob / failJob / throwError) that Nano rejected
+ * with a non-2xx `commandResult`, after the uniform job-command retry rule was
+ * applied. Carries the status/body so the caller can attribute it to the job.
+ */
+export class JobCommandError extends Error {
+  constructor(
+    readonly command: string,
+    readonly jobKey: string,
+    readonly status: number,
+    readonly body: unknown,
+  ) {
+    super(`falcon ${command} for job ${jobKey} rejected: ${status} ${JSON.stringify(body ?? null)}`);
+    this.name = "JobCommandError";
+  }
+}
+
+/**
+ * The outcome of a job command is unknown: it was (or may have been) sent, but
+ * no `commandResult` arrived — the link dropped, or the ack timed out. Like a
+ * REST transport error after the request was sent, this is never a success.
+ */
+export class JobCommandOutcomeUnknownError extends Error {
+  constructor(
+    readonly command: string,
+    readonly jobKey: string,
+    readonly reason: "link-lost" | "timeout" | "not-connected",
+  ) {
+    super(`falcon ${command} for job ${jobKey}: outcome unknown (${reason})`);
+    this.name = "JobCommandOutcomeUnknownError";
+  }
+}
+
+/** Uniform job-command retry policy (mirrors the upstream SDK HTTP retry defaults). */
+export interface JobCommandRetryPolicy {
+  maxAttempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+}
+
+export const DEFAULT_JOB_COMMAND_RETRY: JobCommandRetryPolicy = { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 2000 };
+
+/** Default bound (ms) on waiting for a job command's `commandResult` ack. */
+export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+/**
+ * The upstream SDK's HTTP retry classifier, applied to a Falcon `commandResult`
+ * status/body exactly as the REST path applies it to an HTTP response:
+ * 429 and RESOURCE_EXHAUSTED backpressure (503 / 500) are retryable; anything
+ * else is final.
+ */
+export function isRetryableCommandStatus(status: number, body: unknown): boolean {
+  if (status === 429) return true;
+  const b = (body && typeof body === "object" ? body : {}) as { title?: unknown; detail?: unknown };
+  const exhausted = (v: unknown) => typeof v === "string" && /RESOURCE_EXHAUSTED/.test(v);
+  if (status === 503) return b.title === "RESOURCE_EXHAUSTED";
+  if (status === 500) return exhausted(b.title) || exhausted(b.detail);
+  return false;
+}
+
 export class FalconTransport {
   private url: string;
   /** Extra HTTP headers for the WebSocket upgrade (e.g. Authorization). */
@@ -148,6 +215,9 @@ export class FalconTransport {
    * client-side under admission backpressure instead of flooding the gateway.
    */
   private credits = 0;
+  /** Bound (ms) on a job command's ack; on expiry the outcome is unknown. */
+  private commandTimeoutMs: number;
+  private retryPolicy: JobCommandRetryPolicy;
   private creditWaiters: CreditWaiter[] = [];
 
   constructor(
@@ -155,8 +225,13 @@ export class FalconTransport {
     path: string,
     defaultSubmitTimeoutMs?: number,
     connectTimeoutMs?: number,
+    commandTimeoutMs?: number,
+    retryPolicy: JobCommandRetryPolicy = DEFAULT_JOB_COMMAND_RETRY,
     headers: Record<string, string> = {},
   ) {
+    this.commandTimeoutMs =
+      commandTimeoutMs !== undefined && commandTimeoutMs > 0 ? commandTimeoutMs : DEFAULT_COMMAND_TIMEOUT_MS;
+    this.retryPolicy = retryPolicy;
     this.url = falconUrl(restAddress, path);
     this.headers = headers;
     this.defaultSubmitTimeoutMs =
@@ -508,7 +583,7 @@ export class FalconTransport {
     this.send({
       type: "subscribe",
       jobType: sub.jobType,
-      jobCredits: sub.credits,
+      jobCredits: sub.availableCredits ? Math.max(0, sub.availableCredits()) : sub.credits,
       worker: sub.worker,
       timeout: sub.timeoutMs,
       fetchVariable: sub.fetchVariables,
@@ -650,14 +725,73 @@ export class FalconTransport {
     this.subs.delete(jobType);
   }
 
-  completeJob(jobKey: string, variables?: Record<string, unknown>): void {
-    this.send({ type: "completeJob", corr: this.nextCorr(), jobKey, variables: variables ?? null });
+  /**
+   * Send one job command and wait for its `commandResult`. Resolves with the
+   * status/body; rejects with {@link JobCommandOutcomeUnknownError} when the
+   * link is down, drops, or the ack times out.
+   */
+  private sendJobCommand(command: string, jobKey: string, frame: Json): Promise<{ status: number; body: unknown }> {
+    if (!this.ws || !this.open) {
+      return Promise.reject(new JobCommandOutcomeUnknownError(command, jobKey, "not-connected"));
+    }
+    const corr = this.nextCorr();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.get(corr) === entry) this.pending.delete(corr);
+        reject(new JobCommandOutcomeUnknownError(command, jobKey, "timeout"));
+      }, this.commandTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+      const entry: Pending = {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          // Link loss (socket close) rejects pending with a generic error; a
+          // command that may have reached Nano has an unknown outcome.
+          reject(e instanceof MalformedFrameError ? e : new JobCommandOutcomeUnknownError(command, jobKey, "link-lost"));
+        },
+      };
+      this.pending.set(corr, entry);
+      this.ws!.send(JSON.stringify({ ...frame, corr }));
+    });
   }
-  failJob(jobKey: string, retries?: number, errorMessage?: string): void {
-    this.send({ type: "failJob", corr: this.nextCorr(), jobKey, retries: retries ?? 0, errorMessage: errorMessage ?? null });
+
+  /**
+   * Run a job command to its acked outcome, applying the uniform job-command
+   * retry rule (see {@link isRetryableCommandStatus}) to non-2xx results.
+   * Unknown outcomes are not retried: the command may already have applied.
+   */
+  private async jobCommand(command: string, jobKey: string, frame: Json): Promise<void> {
+    const { maxAttempts, baseDelayMs, maxDelayMs } = this.retryPolicy;
+    for (let attempt = 1; ; attempt++) {
+      const r = await this.sendJobCommand(command, jobKey, frame);
+      if (r.status >= 200 && r.status < 300) return;
+      if (attempt >= maxAttempts || !isRetryableCommandStatus(r.status, r.body)) {
+        throw new JobCommandError(command, jobKey, r.status, r.body);
+      }
+      const cap = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
+      await sleep(Math.floor(Math.random() * cap));
+    }
   }
-  throwError(jobKey: string, errorCode: string, errorMessage?: string): void {
-    this.send({ type: "throwError", corr: this.nextCorr(), jobKey, errorCode, errorMessage: errorMessage ?? null });
+
+  /** Complete a job; resolves only once Nano acks it with a 2xx `commandResult`. */
+  completeJob(jobKey: string, variables?: Record<string, unknown>): Promise<void> {
+    return this.jobCommand("completeJob", jobKey, { type: "completeJob", jobKey, variables: variables ?? null });
+  }
+  /** Fail a job; resolves only once Nano acks it with a 2xx `commandResult`. */
+  failJob(jobKey: string, retries?: number, errorMessage?: string): Promise<void> {
+    return this.jobCommand("failJob", jobKey, {
+      type: "failJob",
+      jobKey,
+      retries: retries ?? 0,
+      errorMessage: errorMessage ?? null,
+    });
+  }
+  /** Throw a BPMN error; resolves only once Nano acks it with a 2xx `commandResult`. */
+  throwError(jobKey: string, errorCode: string, errorMessage?: string): Promise<void> {
+    return this.jobCommand("throwError", jobKey, { type: "throwError", jobKey, errorCode, errorMessage: errorMessage ?? null });
   }
   grantCredits(jobType: string, n: number): void {
     this.send({ type: "jobCredits", jobType, n });
