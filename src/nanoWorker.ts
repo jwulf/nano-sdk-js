@@ -124,7 +124,9 @@ export class NanoJobWorker {
    * Free one job slot: decrement the in-flight count and return the credit to
    * the server. Called exactly once per job, and only after its command has
    * settled (acked, finally rejected, or outcome unknown) — never on send — so
-   * in-flight jobs plus unacknowledged commands stay bounded by maxParallelJobs.
+   * the work this worker tracks stays bounded by maxParallelJobs. A timed-out
+   * command (outcome unknown) has released its slot while Nano may still be
+   * processing it, so Nano-side unacknowledged commands can briefly exceed it.
    */
   private release(): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
