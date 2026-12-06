@@ -33,6 +33,10 @@ type UpstreamConfig = NonNullable<UpstreamOpts extends { config?: infer C } ? C 
 // `config` is re-declared (not intersected) so CAMUNDA_AUTH_STRATEGY can be
 // widened to include BEARER: an intersection with the upstream union would
 // narrow it back to NONE | OAUTH | BASIC and reject "BEARER" at compile time.
+type UpstreamAuthStrategy = UpstreamConfig extends { CAMUNDA_AUTH_STRATEGY?: infer S } ? Exclude<S, undefined> : never;
+/** Auth strategies accepted by this SDK: the upstream ones plus BEARER. */
+export type NanoAuthStrategy = UpstreamAuthStrategy | "BEARER";
+
 type AnyOpts = Omit<UpstreamOpts, "config"> & {
   config?: Omit<UpstreamConfig, "CAMUNDA_AUTH_STRATEGY"> & Record<string, unknown> & {
     CAMUNDA_TRANSPORT?: NanoTransport;
@@ -55,9 +59,9 @@ type AnyOpts = Omit<UpstreamOpts, "config"> & {
     /**
      * Auth strategy. In addition to the upstream NONE | OAUTH | BASIC, this SDK
      * supports BEARER: a static `Authorization: Bearer <CAMUNDA_BEARER_TOKEN>`
-     * on every REST call, the topology probe and the Falcon upgrade.
+     * on every REST call, the topology probe and the Falcon upgrade. Other values fail to compile.
      */
-    CAMUNDA_AUTH_STRATEGY?: "NONE" | "OAUTH" | "BASIC" | "BEARER" | string;
+    CAMUNDA_AUTH_STRATEGY?: NanoAuthStrategy;
     /** Static bearer token (secret) for CAMUNDA_AUTH_STRATEGY=BEARER. */
     CAMUNDA_BEARER_TOKEN?: string;
   };

@@ -10,4 +10,10 @@ describe("bearer config typing", () => {
     const opts: Opts = { config: { CAMUNDA_AUTH_STRATEGY: "BEARER", CAMUNDA_BEARER_TOKEN: "t" } };
     expect(opts.config?.CAMUNDA_AUTH_STRATEGY).toBe("BEARER");
   });
+  it("rejects unknown CAMUNDA_AUTH_STRATEGY values at compile time", () => {
+    // @ts-expect-error -- not a valid strategy
+    const bad: Opts = { config: { CAMUNDA_AUTH_STRATEGY: "BEARR" } };
+    const ok: Opts = { config: { CAMUNDA_AUTH_STRATEGY: "OAUTH" } };
+    expect(bad && ok).toBeTruthy();
+  });
 });
