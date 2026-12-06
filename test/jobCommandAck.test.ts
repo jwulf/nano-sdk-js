@@ -210,6 +210,31 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
     expect(gw.commands.length).toBe(0);
   });
 
+  it("retries send the variables as they were at call time, even if the caller mutates them", async () => {
+    gw = await startGateway(1);
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+    });
+    const vars: Record<string, unknown> = { n: 1 };
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: (job: any) => {
+        const p = job.complete(vars);
+        vars.n = 2;
+        return p;
+      },
+    });
+    await waitFor(() => gw!.commands.length === 1);
+    expect(gw.commands[0]!.variables).toEqual({ n: 1 });
+    gw.ack(gw.commands[0]!, 503, { title: "RESOURCE_EXHAUSTED" });
+    await waitFor(() => gw!.commands.length === 1);
+    expect(gw.commands[0]!.variables).toEqual({ n: 1 });
+    gw.ack(gw.commands[0]!);
+  });
+
   it("reports an unknown outcome, not success, when the link drops with acks pending", async () => {
     gw = await startGateway(2);
     t = new FalconTransport(gw.restAddress, "/falcon");

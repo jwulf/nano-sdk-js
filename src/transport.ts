@@ -781,8 +781,12 @@ export class FalconTransport {
    */
   private async jobCommand(command: string, jobKey: string, frame: Json): Promise<void> {
     const { maxAttempts, baseDelayMs, maxDelayMs } = this.retryPolicy;
+    // Snapshot the frame once: every retry of this logical command must send
+    // the same data, even if the caller mutates its variables object meanwhile.
+    // (A non-serializable payload rejects here, before anything is sent.)
+    const snapshot = JSON.parse(JSON.stringify(frame)) as Json;
     for (let attempt = 1; ; attempt++) {
-      const r = await this.sendJobCommand(command, jobKey, frame);
+      const r = await this.sendJobCommand(command, jobKey, snapshot);
       if (r.status >= 200 && r.status < 300) return;
       if (attempt >= maxAttempts || !isRetryableCommandStatus(r.status, r.body)) {
         throw new JobCommandError(command, jobKey, r.status, r.body);
