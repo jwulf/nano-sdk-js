@@ -21,6 +21,8 @@ interface FakeGateway {
   restAddress: string;
   /** Job commands received and not yet acked. */
   commands: Frame[];
+  /** Every subscribe frame received (one per (re)connect). */
+  subscribes: Frame[];
   /** Max (jobs pushed - credits... ) i.e. outstanding jobs held by the client. */
   outstanding: () => number;
   maxOutstanding: () => number;
@@ -38,6 +40,7 @@ function startGateway(totalJobs: number): Promise<FakeGateway> {
     const wss = new WebSocketServer({ server: http });
     const sockets: WebSocket[] = [];
     const commands: Frame[] = [];
+    const subscribes: Frame[] = [];
     let nextJob = 1;
     let credits = 0;
     let outstanding = 0;
@@ -60,6 +63,7 @@ function startGateway(totalJobs: number): Promise<FakeGateway> {
       ws.on("message", (data) => {
         const f = JSON.parse(data.toString()) as Frame;
         if (f.type === "subscribe") {
+          subscribes.push(f);
           credits = f.jobCredits;
           pump();
         } else if (f.type === "jobCredits") {
@@ -75,6 +79,7 @@ function startGateway(totalJobs: number): Promise<FakeGateway> {
       resolve({
         restAddress: `http://127.0.0.1:${port}`,
         commands,
+        subscribes,
         outstanding: () => outstanding,
         maxOutstanding: () => maxOutstanding,
         ack: (c, status = 204, body = null) => {
@@ -225,6 +230,47 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
       expect(o).toBeInstanceOf(JobCommandOutcomeUnknownError);
       expect((o as JobCommandOutcomeUnknownError).reason).toBe("link-lost");
     }
+  });
+
+  it("resubscribes after reconnect with only the free slots, then replenishes up to the limit", async () => {
+    gw = await startGateway(10);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    const gates: Array<() => void> = [];
+    let received = 0;
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 3,
+      jobHandler: async (job: any) => {
+        received += 1;
+        await new Promise<void>((r) => gates.push(r));
+        return job.complete({});
+      },
+    });
+    // Two handlers stay running across the reconnect; one slot is free.
+    await waitFor(() => gates.length === 3);
+    gates.shift()!();
+    await waitFor(() => gw!.commands.length === 1);
+    gw.ack(gw.commands[0]!);
+    await waitFor(() => gates.length === 3); // freed slot refilled
+    gates.shift()!();
+    await waitFor(() => gw!.commands.length === 1);
+    gw.dropLinks(); // the pending command settles (outcome unknown) and frees its slot
+    await waitFor(() => gw!.subscribes.length === 2);
+    // 3 slots minus the 2 handlers still running.
+    expect(gw.subscribes[1]!.jobCredits).toBe(1);
+    await waitFor(() => gates.length === 3);
+    await sleep(50);
+    expect(gates.length).toBe(3);
+    // Settling the retained jobs replenishes credits without exceeding the limit.
+    while (received < 10 || gates.length > 0 || gw.commands.length > 0) {
+      await waitFor(() => gates.length > 0 || gw!.commands.length > 0);
+      if (gates.length > 0) gates.shift()!();
+      await waitFor(() => gw!.commands.length > 0);
+      gw.ack(gw.commands[0]!);
+      await sleep(10);
+      expect(gates.length + gw.commands.length).toBeLessThanOrEqual(3);
+    }
+    expect(received).toBe(10);
   });
 
   it("reports an unknown outcome when the ack times out", async () => {

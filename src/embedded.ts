@@ -60,8 +60,19 @@ export class EmbeddedTransport {
     return { status: 200, body: { processInstanceKey, variables }, completion: { processCompleted: true, variables, processInstanceKey } };
   }
 
-  async subscribe(sub: { jobType: string; worker: string; credits: number; timeoutMs: number; onJob: (j: any) => void }): Promise<void> {
-    this.subs.set(sub.jobType, { worker: sub.worker, credits: sub.credits, timeoutMs: sub.timeoutMs, onJob: sub.onJob });
+  async subscribe(sub: {
+    jobType: string;
+    worker: string;
+    credits: number;
+    /** Live free slots (maxParallelJobs minus jobs still held); preferred over `credits`. */
+    availableCredits?: () => number;
+    timeoutMs: number;
+    onJob: (j: any) => void;
+  }): Promise<void> {
+    // Like Falcon, start from the worker's live free slots so jobs still held
+    // across a stop()/start() keep their slots and maxParallelJobs is never exceeded.
+    const credits = sub.availableCredits ? Math.max(0, sub.availableCredits()) : sub.credits;
+    this.subs.set(sub.jobType, { worker: sub.worker, credits, timeoutMs: sub.timeoutMs, onJob: sub.onJob });
     if (!this.timer) this.timer = setInterval(() => this.pump(), this.pollMs);
   }
   unsubscribe(jobType: string): void { this.subs.delete(jobType); }
