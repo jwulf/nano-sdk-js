@@ -220,7 +220,7 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
     }
     if (!nano) return null;
     if (!transport) {
-      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, commandTimeoutMs, retryPolicy, headers);
+      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, headers, commandTimeoutMs, retryPolicy);
       try {
         // Eagerly open the socket so a proxy-blocked WebSocket surfaces here
         // (single failure) rather than on every request.

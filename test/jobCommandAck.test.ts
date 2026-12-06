@@ -181,7 +181,7 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
 
   it("attributes a rejected ack to its job and applies the retry rule", async () => {
     gw = await startGateway(1);
-    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, {
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, undefined, {
       maxAttempts: 3,
       baseDelayMs: 1,
       maxDelayMs: 2,
@@ -212,7 +212,7 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
 
   it("retries send the variables as they were at call time, even if the caller mutates them", async () => {
     gw = await startGateway(1);
-    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, {
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, undefined, {
       maxAttempts: 3,
       baseDelayMs: 1,
       maxDelayMs: 2,
@@ -300,7 +300,7 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
 
   it("reports an unknown outcome when the ack times out", async () => {
     gw = await startGateway(1);
-    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, 50);
+    t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, 50);
     let outcome: unknown;
     w = new NanoJobWorker(t, {
       jobType: "t",
@@ -331,7 +331,7 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
     process.on("unhandledRejection", onUnhandled);
     try {
       gw = await startGateway(1);
-      t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, 30);
+      t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, undefined, 30);
       w = new NanoJobWorker(t, {
         jobType: "t",
         maxParallelJobs: 1,
@@ -370,6 +370,24 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
     expect(e).toBeInstanceOf(JobCommandOutcomeUnknownError);
     expect((e as JobCommandOutcomeUnknownError).reason).toBe("link-lost");
     expect((t as any).pending.size).toBe(0);
+  });
+
+  it("keeps the unknown-outcome error when returning the slot's credit also throws", async () => {
+    gw = await startGateway(1);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    let outcome: unknown;
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: (job: any) => {
+        (t as any).ws.send = () => {
+          throw new Error("socket dead");
+        };
+        return job.complete({}).catch((e: unknown) => ((outcome = e), job));
+      },
+    });
+    await waitFor(() => outcome !== undefined);
+    expect(outcome).toBeInstanceOf(JobCommandOutcomeUnknownError);
   });
 
   it("fails a job whose handler throws before acting: decremented retries, one command, credit only after ack", async () => {

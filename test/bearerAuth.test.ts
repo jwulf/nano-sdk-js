@@ -193,7 +193,7 @@ describe("BEARER on the wire", () => {
   it("a 401 on the Falcon upgrade is an auth error", async () => {
     gw = await startGateway(TOKEN);
     const { FalconTransport } = await import("../src/transport.js");
-    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, undefined, undefined, { authorization: "Bearer wrong" });
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: "Bearer wrong" });
     await expect(t.connect()).rejects.toBeInstanceOf(NanoAuthError);
     t.close();
   });
@@ -216,7 +216,7 @@ describe("BEARER on the wire", () => {
   it("a 401 on an unauthenticated Falcon upgrade is a plain connect failure, not an auth error", async () => {
     gw = await startGateway(TOKEN);
     const { FalconTransport } = await import("../src/transport.js");
-    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, undefined, undefined, { "x-trace": "1" });
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { "x-trace": "1" });
     const err = await t.connect().catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(NanoAuthError);
@@ -226,7 +226,7 @@ describe("BEARER on the wire", () => {
   it("a rejected token on background reconnect is terminal and observable", async () => {
     gw = await startGateway(TOKEN);
     const { FalconTransport } = await import("../src/transport.js");
-    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, undefined, undefined, { authorization: `Bearer ${TOKEN}` });
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: `Bearer ${TOKEN}` });
     await t.connect();
     gw.setToken("rotated");
     gw.dropClients();
@@ -251,7 +251,7 @@ describe("BEARER on the wire", () => {
     gw = await startGateway(TOKEN);
     const { FalconTransport } = await import("../src/transport.js");
     const { NanoJobWorker } = await import("../src/nanoWorker.js");
-    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, undefined, undefined, { authorization: `Bearer ${TOKEN}` });
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: `Bearer ${TOKEN}` });
     const w = new NanoJobWorker(t, { jobType: "j", jobHandler: async () => undefined as any, autoStart: false });
     await w.start();
     gw.setToken("rotated");

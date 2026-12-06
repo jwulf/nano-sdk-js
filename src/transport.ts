@@ -225,9 +225,9 @@ export class FalconTransport {
     path: string,
     defaultSubmitTimeoutMs?: number,
     connectTimeoutMs?: number,
+    headers: Record<string, string> = {},
     commandTimeoutMs?: number,
     retryPolicy: JobCommandRetryPolicy = DEFAULT_JOB_COMMAND_RETRY,
-    headers: Record<string, string> = {},
   ) {
     this.commandTimeoutMs =
       commandTimeoutMs !== undefined && commandTimeoutMs > 0 ? commandTimeoutMs : DEFAULT_COMMAND_TIMEOUT_MS;

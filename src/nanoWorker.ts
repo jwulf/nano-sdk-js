@@ -135,7 +135,17 @@ export class NanoJobWorker {
     // Before the subscription has read its initial free slots (e.g. during a
     // restart's pending connect), the freed slot is counted by that read, so
     // granting here too would let the gateway exceed maxParallelJobs.
-    if (!this.stopped && this.creditsSynced) this.transport?.grantCredits(this.jobType, 1);
+    if (!this.stopped && this.creditsSynced) {
+      // Never let a credit-send failure (e.g. a dead socket) escape: release()
+      // runs in the action's `finally`, so a throw here would replace the
+      // command's own outcome (e.g. JobCommandOutcomeUnknownError).
+      try {
+        this.transport?.grantCredits(this.jobType, 1);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.warn(`[@nanobpm/sdk] failed to return job credit for '${this.jobType}':`, err);
+      }
+    }
   }
 
   private enrich(raw: JobFrame) {
