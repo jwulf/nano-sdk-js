@@ -241,6 +241,66 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
     expect((outcome as JobCommandOutcomeUnknownError).reason).toBe("timeout");
   });
 
+  it("does not replenish credits for commands settling after stop()", async () => {
+    gw = await startGateway(5);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    w = new NanoJobWorker(t, { jobType: "t", maxParallelJobs: 1, jobHandler: (job: any) => job.complete({}) });
+    await waitFor(() => gw!.commands.length === 1);
+    w.stop();
+    gw.ack(gw.commands[0]!);
+    await sleep(100);
+    // No credit was granted after stop, so no new job was pushed.
+    expect(gw.commands.length).toBe(0);
+    expect(gw.outstanding()).toBe(0);
+  });
+
+  it("never raises an unhandled rejection when the handler fires an action without awaiting", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      gw = await startGateway(1);
+      t = new FalconTransport(gw.restAddress, "/falcon", undefined, undefined, 30);
+      w = new NanoJobWorker(t, {
+        jobType: "t",
+        maxParallelJobs: 1,
+        jobHandler: (job: any) => {
+          void job.complete({});
+          void job.complete({}); // duplicate action, also not awaited
+        },
+      });
+      await waitFor(() => gw!.commands.length === 1);
+      await sleep(150); // ack times out -> rejection
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("leaves no pending entry when serialization fails", async () => {
+    gw = await startGateway(0);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    await t.connect();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    await expect(t.completeJob("9", circular)).rejects.toBeInstanceOf(TypeError);
+    expect((t as any).pending.size).toBe(0);
+    expect(gw.commands.length).toBe(0);
+  });
+
+  it("reports an unknown outcome and cleans up when the socket send throws", async () => {
+    gw = await startGateway(0);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    await t.connect();
+    (t as any).ws.send = () => {
+      throw new Error("boom");
+    };
+    const e = await t.completeJob("9", {}).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(JobCommandOutcomeUnknownError);
+    expect((e as JobCommandOutcomeUnknownError).reason).toBe("link-lost");
+    expect((t as any).pending.size).toBe(0);
+  });
+
   it("classifies statuses like the REST retry rule", () => {
     expect(isRetryableCommandStatus(429, null)).toBe(true);
     expect(isRetryableCommandStatus(503, { title: "RESOURCE_EXHAUSTED" })).toBe(true);

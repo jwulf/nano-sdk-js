@@ -117,14 +117,23 @@ export class NanoJobWorker {
    */
   private release(): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
-    this.transport?.grantCredits(this.jobType, 1);
+    // After stop() the gateway must not be offered more work: a pushed job
+    // would be silently dropped (there is no local handler any more).
+    if (!this.stopped) this.transport?.grantCredits(this.jobType, 1);
   }
 
   private enrich(raw: JobFrame) {
     // A job takes exactly one action; the first one owns the slot.
     let acted: Promise<void> | null = null;
+    // The promise handed back to the handler is observed here (a no-op catch)
+    // so a handler that fires an action without awaiting it never causes an
+    // unhandled rejection; callers that await it still see the rejection.
+    const observed = (q: Promise<typeof JobActionReceipt>) => {
+      q.catch(() => undefined);
+      return q;
+    };
     const act = (run: () => Promise<void> | void): Promise<typeof JobActionReceipt> => {
-      if (acted) return acted.then(() => JobActionReceipt);
+      if (acted) return observed(acted.then(() => JobActionReceipt));
       const p = (async () => {
         try {
           await run();
@@ -133,7 +142,7 @@ export class NanoJobWorker {
         }
       })();
       acted = p;
-      return p.then(() => JobActionReceipt);
+      return observed(p.then(() => JobActionReceipt));
     };
     const job = {
       ...raw,

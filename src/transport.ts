@@ -735,6 +735,16 @@ export class FalconTransport {
       return Promise.reject(new JobCommandOutcomeUnknownError(command, jobKey, "not-connected"));
     }
     const corr = this.nextCorr();
+    // Serialize before registering anything: a non-serializable payload (e.g.
+    // circular variables) never reached Nano, so reject without leaving a
+    // pending entry or timer behind.
+    let payload: string;
+    try {
+      payload = JSON.stringify({ ...frame, corr });
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const ws = this.ws;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.get(corr) === entry) this.pending.delete(corr);
@@ -754,7 +764,13 @@ export class FalconTransport {
         },
       };
       this.pending.set(corr, entry);
-      this.ws!.send(JSON.stringify({ ...frame, corr }));
+      try {
+        ws.send(payload);
+      } catch {
+        clearTimeout(timer);
+        if (this.pending.get(corr) === entry) this.pending.delete(corr);
+        reject(new JobCommandOutcomeUnknownError(command, jobKey, "link-lost"));
+      }
     });
   }
 
