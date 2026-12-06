@@ -33,6 +33,14 @@ export class NanoJobWorker {
   private subscribePromise: Promise<void> | null = null;
   /** Terminal initialization failure (e.g. NanoAuthError); start() rejects with it. */
   private initError: unknown = null;
+  /**
+   * True once the transport has read our live free slots for the current
+   * subscription (i.e. the subscribe frame carrying them was built). Until
+   * then a freed slot is already counted by that initial read, so release()
+   * must not also grant it as an incremental credit (double-count). Reset by
+   * stop().
+   */
+  private creditsSynced = false;
   readonly jobType: string;
   readonly name: string;
 
@@ -94,7 +102,10 @@ export class NanoJobWorker {
         jobType: this.jobType,
         worker: this.name,
         credits: this.credits,
-        availableCredits: () => this.credits - this.inFlight,
+        availableCredits: () => {
+          this.creditsSynced = true;
+          return this.credits - this.inFlight;
+        },
         timeoutMs: this.cfg.jobTimeoutMs ?? 60_000,
         fetchVariables: this.cfg.fetchVariables ?? null,
         onJob: (raw) => void this.dispatch(raw),
@@ -119,7 +130,10 @@ export class NanoJobWorker {
     this.inFlight = Math.max(0, this.inFlight - 1);
     // After stop() the gateway must not be offered more work: a pushed job
     // would be silently dropped (there is no local handler any more).
-    if (!this.stopped) this.transport?.grantCredits(this.jobType, 1);
+    // Before the subscription has read its initial free slots (e.g. during a
+    // restart's pending connect), the freed slot is counted by that read, so
+    // granting here too would let the gateway exceed maxParallelJobs.
+    if (!this.stopped && this.creditsSynced) this.transport?.grantCredits(this.jobType, 1);
   }
 
   private enrich(raw: JobFrame) {
@@ -193,6 +207,7 @@ export class NanoJobWorker {
     this.stopped = true;
     this.startRequested = false;
     this.subscribePromise = null;
+    this.creditsSynced = false;
     this.transport?.unsubscribe(this.jobType);
   }
   close(): void {
