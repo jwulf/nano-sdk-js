@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/jwulf/nano-sdk-js/compare/v1.2.7...v1.3.0) (2026-12-06)
+
+
+### Features
+
+* **auth:** static bearer token auth (CAMUNDA_AUTH_STRATEGY=BEARER) for REST + Falcon ([#15](https://github.com/jwulf/nano-sdk-js/issues/15)) ([2ad401c](https://github.com/jwulf/nano-sdk-js/commit/2ad401cc90f890832bf16ca73ffeafdb634009d8)), closes [#14](https://github.com/jwulf/nano-sdk-js/issues/14)
+
 ## [1.2.7](https://github.com/jwulf/nano-sdk-js/compare/v1.2.6...v1.2.7) (2026-08-20)
 
 
