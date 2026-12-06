@@ -347,6 +347,58 @@ describe("Falcon job commands settle on commandResult ack (issue #16)", () => {
     expect((t as any).pending.size).toBe(0);
   });
 
+  it("fails a job whose handler throws before acting: decremented retries, one command, credit only after ack", async () => {
+    gw = await startGateway(2);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    w = new NanoJobWorker(t, {
+      jobType: "t",
+      maxParallelJobs: 1,
+      jobHandler: () => {
+        throw new Error("kaboom");
+      },
+    });
+    await waitFor(() => gw!.commands.length === 1);
+    const c = gw.commands[0]!;
+    expect(c.type).toBe("failJob");
+    expect(c.jobKey).toBe("1");
+    expect(c.retries).toBe(2);
+    await sleep(100);
+    // Exactly one command; no credit replenished while the ack is pending.
+    expect(gw.commands.length).toBe(1);
+    expect(gw.outstanding()).toBe(1);
+    gw.ack(c);
+    await waitFor(() => gw!.commands.length === 1 && gw!.commands[0]!.jobKey === "2");
+    gw.ack(gw.commands[0]!);
+  });
+
+  it("sends no second command when the handler throws after starting complete()", async () => {
+    gw = await startGateway(2);
+    t = new FalconTransport(gw.restAddress, "/falcon");
+    const errSpy = console.error;
+    console.error = () => undefined;
+    try {
+      w = new NanoJobWorker(t, {
+        jobType: "t",
+        maxParallelJobs: 1,
+        jobHandler: (job: any) => {
+          void job.complete({});
+          throw new Error("after complete");
+        },
+      });
+      await waitFor(() => gw!.commands.length === 1);
+      await sleep(100);
+      expect(gw.commands.length).toBe(1);
+      expect(gw.commands[0]!.type).toBe("completeJob");
+      expect(gw.outstanding()).toBe(1);
+      gw.ack(gw.commands[0]!);
+      await waitFor(() => gw!.commands.length === 1 && gw!.commands[0]!.jobKey === "2");
+      expect(gw.commands[0]!.type).toBe("completeJob");
+      gw.ack(gw.commands[0]!);
+    } finally {
+      console.error = errSpy;
+    }
+  });
+
   it("classifies statuses like the REST retry rule", () => {
     expect(isRetryableCommandStatus(429, null)).toBe(true);
     expect(isRetryableCommandStatus(503, { title: "RESOURCE_EXHAUSTED" })).toBe(true);
