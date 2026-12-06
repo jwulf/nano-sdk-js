@@ -76,6 +76,16 @@ type AnyOpts = Omit<UpstreamOpts, "config"> & {
   embeddedHost?: EmbeddedHost;
 };
 
+/**
+ * The environment to read settings from: an explicit `opts.env` override when
+ * supplied (exactly as the upstream SDK's config hydration does), else
+ * `process.env`. Every resolver below reads through this so an override applies
+ * uniformly to REST and Falcon settings.
+ */
+function envOf(opts?: AnyOpts): Record<string, string | undefined> {
+  return (opts as any)?.env ?? (typeof process !== "undefined" ? process.env : undefined) ?? {};
+}
+
 function isTruthyEnv(v: unknown): boolean {
   if (v === undefined || v === null) return false;
   const s = String(v).trim().toLowerCase();
@@ -84,8 +94,7 @@ function isTruthyEnv(v: unknown): boolean {
 
 function forceRest(opts?: AnyOpts): boolean {
   const fromOpts = (opts?.config as any)?.CAMUNDA_FORCE_REST;
-  const fromEnv =
-    typeof process !== "undefined" ? process.env?.CAMUNDA_FORCE_REST : undefined;
+  const fromEnv = envOf(opts).CAMUNDA_FORCE_REST;
   return isTruthyEnv(fromOpts) || isTruthyEnv(fromEnv);
 }
 
@@ -94,7 +103,7 @@ function resolveMode(opts?: AnyOpts): NanoTransport {
   // (e.g. corporate proxies). Wins over CAMUNDA_TRANSPORT.
   if (forceRest(opts)) return "rest";
   const fromOpts = opts?.config?.CAMUNDA_TRANSPORT as NanoTransport | undefined;
-  const fromEnv = (typeof process !== "undefined" ? process.env?.CAMUNDA_TRANSPORT : undefined) as NanoTransport | undefined;
+  const fromEnv = envOf(opts).CAMUNDA_TRANSPORT as NanoTransport | undefined;
   return fromOpts ?? fromEnv ?? "auto";
 }
 
@@ -107,7 +116,7 @@ function resolveMode(opts?: AnyOpts): NanoTransport {
 function resolveSubmitTimeoutMs(opts?: AnyOpts): number | undefined {
   const raw =
     (opts?.config?.CAMUNDA_NANO_SUBMIT_TIMEOUT_MS as string | number | undefined) ??
-    (typeof process !== "undefined" ? process.env?.CAMUNDA_NANO_SUBMIT_TIMEOUT_MS : undefined);
+    envOf(opts).CAMUNDA_NANO_SUBMIT_TIMEOUT_MS;
   const n = typeof raw === "string" ? Number(raw) : raw;
   return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : undefined;
 }
@@ -128,7 +137,7 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 function resolveConnectTimeoutMs(opts?: AnyOpts): number | undefined {
   const raw =
     (opts?.config?.CAMUNDA_NANO_CONNECT_TIMEOUT_MS as string | number | undefined) ??
-    (typeof process !== "undefined" ? process.env?.CAMUNDA_NANO_CONNECT_TIMEOUT_MS : undefined);
+    envOf(opts).CAMUNDA_NANO_CONNECT_TIMEOUT_MS;
   if (raw === undefined || raw === null || raw === "") return DEFAULT_CONNECT_TIMEOUT_MS;
   const n = typeof raw === "string" ? Number(raw) : raw;
   if (!Number.isFinite(n) || n <= 0) return undefined; // explicit opt-out
@@ -139,7 +148,7 @@ function resolveConnectTimeoutMs(opts?: AnyOpts): number | undefined {
 function resolvePositiveInt(opts: AnyOpts | undefined, key: string): number | undefined {
   const raw =
     (opts?.config?.[key] as string | number | undefined) ??
-    (typeof process !== "undefined" ? process.env?.[key] : undefined);
+    envOf(opts)[key];
   if (raw === undefined || raw === null || raw === "") return undefined;
   const n = typeof raw === "string" ? Number(raw) : raw;
   return Number.isFinite(n) && n > 0 ? n : undefined;
@@ -147,9 +156,11 @@ function resolvePositiveInt(opts: AnyOpts | undefined, key: string): number | un
 
 /**
  * Job-command retry policy for Falcon complete/fail/throwError, from the same
- * CAMUNDA_SDK_HTTP_RETRY_* settings the REST path uses.
+ * CAMUNDA_SDK_HTTP_RETRY_* settings the REST path uses (opts.config, then
+ * opts.env or process.env). Exported for tests only.
+ * @internal
  */
-function resolveRetryPolicy(opts?: AnyOpts): JobCommandRetryPolicy {
+export function _resolveRetryPolicy(opts?: AnyOpts): JobCommandRetryPolicy {
   return {
     maxAttempts: resolvePositiveInt(opts, "CAMUNDA_SDK_HTTP_RETRY_MAX_ATTEMPTS") ?? DEFAULT_JOB_COMMAND_RETRY.maxAttempts,
     baseDelayMs: resolvePositiveInt(opts, "CAMUNDA_SDK_HTTP_RETRY_BASE_DELAY_MS") ?? DEFAULT_JOB_COMMAND_RETRY.baseDelayMs,
@@ -189,7 +200,7 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
   const connectTimeoutMs = resolveConnectTimeoutMs(opts);
   // Bound on a Falcon job command's commandResult ack (outcome unknown after).
   const commandTimeoutMs = resolvePositiveInt(opts, "CAMUNDA_NANO_COMMAND_TIMEOUT_MS");
-  const retryPolicy = resolveRetryPolicy(opts);
+  const retryPolicy = _resolveRetryPolicy(opts);
 
   let transport: FalconTransport | null = null;
   let nano: NanoInfo | null | undefined; // undefined = not yet probed
