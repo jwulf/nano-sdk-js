@@ -6,6 +6,7 @@
 // Mirrors the protocol implemented by the engine (server/src/falcon.rs)
 // and the embedded worker SDK (server/src/console/worker_sdk.ts).
 import { falconUrl } from "./detect.js";
+import { NanoAuthError } from "./auth.js";
 import { getWebSocket } from "./ws.js";
 
 type Json = Record<string, unknown>;
@@ -117,6 +118,8 @@ export class ConnectTimeoutError extends Error {
 
 export class FalconTransport {
   private url: string;
+  /** Extra HTTP headers for the WebSocket upgrade (e.g. Authorization). */
+  private headers: Record<string, string>;
   private ws: WebSocket | null = null;
   private open = false;
   private corr = 0;
@@ -128,6 +131,8 @@ export class FalconTransport {
   private closed = false;
   /** True while the background reconnect loop is running (prevents overlap). */
   private reconnecting = false;
+  /** Terminal auth failure seen by the background reconnect loop (token revoked/rotated). */
+  private authError: NanoAuthError | null = null;
   private defaultSubmitTimeoutMs?: number;
   /**
    * Client-side bound (ms) on the Falcon handshake: how long a freshly-opened
@@ -150,8 +155,10 @@ export class FalconTransport {
     path: string,
     defaultSubmitTimeoutMs?: number,
     connectTimeoutMs?: number,
+    headers: Record<string, string> = {},
   ) {
     this.url = falconUrl(restAddress, path);
+    this.headers = headers;
     this.defaultSubmitTimeoutMs =
       defaultSubmitTimeoutMs !== undefined && defaultSubmitTimeoutMs > 0
         ? defaultSubmitTimeoutMs
@@ -185,7 +192,13 @@ export class FalconTransport {
     if (this.ws && this.open) this.ws.send(JSON.stringify(frame));
   }
 
+  /** Terminal auth failure from the reconnect loop, if any. */
+  get terminalAuthError(): NanoAuthError | null {
+    return this.authError;
+  }
+
   async connect(): Promise<void> {
+    if (this.authError) throw this.authError;
     if (this.closed) throw new Error(`falcon closed: ${this.url}`);
     if (this.open) return;
     if (this.connectPromise) {
@@ -194,6 +207,7 @@ export class FalconTransport {
       // exits because close() was called, so callers must not proceed (e.g. into
       // acquireCredit) against a transport that never came back up.
       await this.connectPromise;
+      if (this.authError) throw this.authError;
       if (!this.open) throw new Error(`falcon not connected (closed or unavailable): ${this.url}`);
       return;
     }
@@ -256,9 +270,12 @@ export class FalconTransport {
           reject(e);
         }
       };
-      void getWebSocket()
+      const needHeaders = Object.keys(this.headers).length > 0;
+      void getWebSocket(needHeaders)
         .then((WS) => {
-          const ws = new WS(this.url);
+          const ws = needHeaders
+            ? new WS(this.url, undefined, { headers: this.headers })
+            : new WS(this.url);
           this.ws = ws;
           // Arm the handshake deadline now that a socket exists. On expiry,
           // reject this attempt and close the socket; `reachedWelcome` stays
@@ -296,8 +313,20 @@ export class FalconTransport {
             }
             this.handle(f, settleResolve);
           };
-          ws.onerror = () => {
+          ws.onerror = (ev: any) => {
             if (this.ws !== ws) return;
+            // `ws` reports a rejected upgrade as "Unexpected server response: 401".
+            const m = /Unexpected server response: (401|403)/.exec(String(ev?.message ?? ev?.error?.message ?? ""));
+            // Only a credentials failure when *we* sent Authorization (BEARER); for
+            // unauthenticated clients a 401/403 upgrade keeps the REST fallback.
+            const sentAuth = Object.keys(this.headers).some((k) => k.toLowerCase() === "authorization");
+            if (m && sentAuth && !this.open) {
+              settleReject(new NanoAuthError(
+                `Nano gateway rejected the Falcon WebSocket upgrade with ${m[1]}: check CAMUNDA_AUTH_STRATEGY / CAMUNDA_BEARER_TOKEN`,
+                Number(m[1]),
+              ));
+              return;
+            }
             // A pre-`welcome` error means this attempt failed. Once we are open,
             // errors surface via `onclose`, which drives the reconnect instead.
             if (!this.open) settleReject(new Error(`falcon connect failed: ${this.url}`));
@@ -372,7 +401,15 @@ export class FalconTransport {
       if (this.closed || this.open) break;
       try {
         await this.openSocket();
-      } catch {
+      } catch (e) {
+        if (e instanceof NanoAuthError) {
+          // Credentials rejected (token revoked/rotated): retrying cannot help.
+          // Make it terminal so waiting and later calls reject with it instead of
+          // hanging on the shared connect promise.
+          this.authError = e;
+          this.close();
+          break;
+        }
         // Transient (engine still down): back off and retry. Swallowed on purpose.
         continue;
       }

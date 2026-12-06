@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.typetest.json",
     "test": "vitest run",
     "verify": "node scripts/verify.mjs"
   },
