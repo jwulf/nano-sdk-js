@@ -1,3 +1,10 @@
+## [1.3.1](https://github.com/jwulf/nano-sdk-js/compare/v1.3.0...v1.3.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **worker:** settle Falcon job commands on Nano's commandResult ack ([#17](https://github.com/jwulf/nano-sdk-js/issues/17)) ([7db7477](https://github.com/jwulf/nano-sdk-js/commit/7db747737612b9c11b324c813ecdc12a955e9766)), closes [#16](https://github.com/jwulf/nano-sdk-js/issues/16)
+
 # [1.3.0](https://github.com/jwulf/nano-sdk-js/compare/v1.2.7...v1.3.0) (2026-12-06)
 
 
