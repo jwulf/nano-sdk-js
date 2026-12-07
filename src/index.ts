@@ -28,7 +28,7 @@ export {
   JobCommandOutcomeUnknownError,
 } from "./transport.js";
 export { EmbeddedTransport, type EmbeddedHost, type EmbeddedJob } from "./embedded.js";
-export { NanoJobWorker } from "./nanoWorker.js";
+export { NanoJobWorker, type ActiveTransport } from "./nanoWorker.js";
 export { NanoAuthError, BearerConfigError } from "./auth.js";
 
 /** auto: upgrade only on Nano. falcon: force. rest: never upgrade. embedded: in-process μ-nano. */
@@ -53,7 +53,8 @@ type AnyOpts = Omit<UpstreamOpts, "config"> & {
      * Client-side bound (ms) on the Falcon WebSocket handshake. If the gateway
      * advertises Falcon but the socket opens without ever completing the
      * handshake (a proxy that blackholes the upgrade), the SDK gives up after
-     * this deadline and falls back to REST instead of hanging. Defaults to
+     * this deadline instead of hanging: auto mode falls back to REST and
+     * re-probes Falcon later; forced Falcon retries with backoff. Defaults to
      * {@link DEFAULT_CONNECT_TIMEOUT_MS}; set `0` to wait indefinitely.
      */
     CAMUNDA_NANO_CONNECT_TIMEOUT_MS?: string | number;
@@ -124,10 +125,11 @@ function resolveSubmitTimeoutMs(opts?: AnyOpts): number | undefined {
 /**
  * Default Falcon handshake deadline (ms). Unlike the submit timeout (which
  * defaults to indefinite backpressure waiting), the connect timeout defaults to
- * a finite value: a stalled handshake must degrade to REST out of the box, not
- * hang. Generous enough not to trip a slow-but-legitimate handshake.
+ * a finite value: a stalled handshake must not hang. Generous enough not to trip
+ * a slow-but-legitimate handshake on a saturated engine (it was 5s, which a
+ * busy gateway exceeded); a timeout is retried, never treated as permanent.
  */
-export const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
 /**
  * Falcon handshake deadline (ms), from `opts.config.CAMUNDA_NANO_CONNECT_TIMEOUT_MS`
@@ -191,7 +193,7 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
   if (mode === "embedded") {
     if (!opts?.embeddedHost) throw new Error("transport 'embedded' requires opts.embeddedHost");
     const transport = new EmbeddedTransport(opts.embeddedHost);
-    return wrapClient(client, async () => transport as any, () => transport.close());
+    return wrapClient(client, async () => transport as any, { onStop: () => transport.close() });
   }
 
   const restAddress = client.getConfig().restAddress;
@@ -202,52 +204,129 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
   const commandTimeoutMs = resolvePositiveInt(opts, "CAMUNDA_NANO_COMMAND_TIMEOUT_MS");
   const retryPolicy = _resolveRetryPolicy(opts);
 
+  const backoff: FalconBackoff = {
+    baseDelayMs: resolvePositiveInt(opts, "CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS") ?? DEFAULT_FALCON_RETRY.baseDelayMs,
+    maxDelayMs: resolvePositiveInt(opts, "CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS") ?? DEFAULT_FALCON_RETRY.maxDelayMs,
+  };
+  const forced = mode === "falcon";
+
   let transport: FalconTransport | null = null;
   let nano: NanoInfo | null | undefined; // undefined = not yet probed
-  // Sticky "falcon is not reachable" flag. Once we've seen a WebSocket handshake
-  // fail (e.g. a proxy blocks WS), stop retrying for this client's lifetime and
-  // fall back to REST — matching the escape-hatch semantics of CAMUNDA_FORCE_REST.
-  let falconDead = false;
-  let warnedDead = false;
-  const markDead = (err: unknown) => {
-    falconDead = true;
-    transport = null;
-    if (!warnedDead) {
-      warnedDead = true;
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[@nanobpm/sdk] Falcon transport unavailable (${redactToken(String((err as Error)?.message ?? err), bearerToken)}); ` +
-          `falling back to REST. Set CAMUNDA_FORCE_REST=1 to skip Falcon detection.`,
-      );
-    }
+  let closed = false;
+  // Auto mode only: Falcon was unreachable; do not re-dial before `downUntil`.
+  // Not sticky — after the cooldown (jittered exponential backoff) the next
+  // ensure() re-probes, and REST-fallback workers are moved back to Falcon.
+  let downUntil = 0;
+  let failures = 0;
+  let inflight: Promise<FalconTransport> | null = null;
+  const warn = (err: unknown, what: string) => {
+    // eslint-disable-next-line no-console
+    console.warn(
+      `[@nanobpm/sdk] Falcon transport unavailable (${redactToken(String((err as Error)?.message ?? err), bearerToken)}); ${what}`,
+    );
+  };
+
+  /** One dial attempt (coalesced across concurrent callers). Rejects on failure. */
+  const dialOnce = (): Promise<FalconTransport> => {
+    if (transport) return Promise.resolve(transport);
+    if (inflight) return inflight;
+    inflight = (async () => {
+      const t = new FalconTransport(base, nano!.falconPath, submitTimeoutMs, connectTimeoutMs, headers, commandTimeoutMs, retryPolicy);
+      try {
+        await t.connect();
+      } catch (e) {
+        try { t.close(); } catch { /* ignore */ }
+        throw e;
+      }
+      if (closed) { t.close(); throw new Error("falcon closed: client stopped"); }
+      transport = t;
+      failures = 0;
+      downUntil = 0;
+      return t;
+    })().finally(() => { inflight = null; });
+    return inflight;
   };
 
   const ensure = async (): Promise<FalconTransport | null> => {
-    if (falconDead) return null;
+    if (closed) return null;
     if (nano === undefined) {
-      nano = mode === "falcon"
+      nano = forced
         ? { engine: "nanobpmn", falconPath: "/falcon" }
         : await detectNano(base, fetch, headers); // NanoAuthError propagates
     }
     if (!nano) return null;
-    if (!transport) {
-      const t = new FalconTransport(base, nano.falconPath, submitTimeoutMs, connectTimeoutMs, headers, commandTimeoutMs, retryPolicy);
+    if (transport) return transport;
+    if (!forced) {
+      // Auto mode: one attempt per cooldown window, then REST.
+      if (Date.now() < downUntil) return null;
       try {
-        // Eagerly open the socket so a proxy-blocked WebSocket surfaces here
-        // (single failure) rather than on every request.
-        await t.connect();
-        transport = t;
+        return await dialOnce();
       } catch (e) {
-        try { t.close(); } catch { /* ignore */ }
-        // Credentials rejected: surface as an auth error, not "Falcon unavailable".
         if (e instanceof NanoAuthError) throw e;
-        markDead(e);
+        const delay = backoffDelay(failures++, backoff);
+        downUntil = Date.now() + delay;
+        warn(e, `falling back to REST; re-probing Falcon in ${delay}ms. Set CAMUNDA_FORCE_REST=1 to skip Falcon detection.`);
         return null;
       }
     }
-    return transport;
+    // Forced Falcon: never fall back to REST. Retry with jittered, capped backoff.
+    for (;;) {
+      try {
+        return await dialOnce();
+      } catch (e) {
+        if (e instanceof NanoAuthError) throw e;
+        if (closed) return null;
+        const delay = backoffDelay(failures++, backoff);
+        warn(e, `CAMUNDA_TRANSPORT=falcon: retrying in ${delay}ms (no REST fallback).`);
+        await sleep(delay);
+        if (closed) return null;
+        if (transport) return transport;
+      }
+    }
   };
-  return wrapClient(client, ensure, () => transport?.close());
+  return wrapClient(client, ensure, {
+    forced,
+    backoff,
+    nextReprobeMs: () => Math.max(0, downUntil - Date.now()),
+    isClosed: () => closed,
+    onStop: () => { closed = true; transport?.close(); },
+  });
+}
+
+/** Backoff for Falcon connect/subscribe retries and auto-mode re-probes. */
+export interface FalconBackoff {
+  baseDelayMs: number;
+  maxDelayMs: number;
+}
+
+/**
+ * Default Falcon connect/subscribe retry backoff (overridable via
+ * CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS / CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS).
+ */
+export const DEFAULT_FALCON_RETRY: FalconBackoff = { baseDelayMs: 500, maxDelayMs: 30_000 };
+
+/** Exponential backoff with equal jitter, capped at maxDelayMs. @internal */
+export function backoffDelay(attempt: number, b: FalconBackoff): number {
+  const exp = Math.min(b.maxDelayMs, b.baseDelayMs * 2 ** Math.min(attempt, 30));
+  return Math.max(1, Math.round(exp / 2 + Math.random() * (exp / 2)));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    // Retry/backoff timers must never keep the host process alive.
+    (t as any)?.unref?.();
+  });
+}
+
+interface WrapOptions {
+  /** CAMUNDA_TRANSPORT=falcon: never fall back to REST. */
+  forced?: boolean;
+  backoff?: FalconBackoff;
+  /** Auto mode: ms until the next Falcon re-probe is allowed. */
+  nextReprobeMs?: () => number;
+  isClosed?: () => boolean;
+  onStop?: () => void;
 }
 
 /** Wrap an upstream client, upgrading createProcessInstance + createJobWorker to
@@ -255,14 +334,21 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
 function wrapClient(
   client: ReturnType<typeof createCamundaClientBase>,
   ensure: () => Promise<{ createInstance: Function; subscribe: Function; close: Function } | null>,
-  onStop?: () => void,
+  wopts: WrapOptions | (() => void) = {},
 ): ReturnType<typeof createCamundaClientBase> {
+  const o: WrapOptions = typeof wopts === "function" ? { onStop: wopts } : wopts;
+  const forced = o.forced ?? false;
+  const backoff = o.backoff ?? DEFAULT_FALCON_RETRY;
+  const isClosed = o.isClosed ?? (() => false);
   return new Proxy(client, {
     get(target, prop, receiver) {
       if (prop === "createProcessInstance") {
         return (input: any, options?: any) => {
           return ensure().then(async (t) => {
-            if (!t) return (target as any).createProcessInstance(input, options);
+            if (!t) {
+              if (forced) throw new Error("falcon closed: client stopped (CAMUNDA_TRANSPORT=falcon has no REST fallback)");
+              return (target as any).createProcessInstance(input, options);
+            }
             try {
               const r = await (t as any).createInstance({
                 processDefinitionId: input?.processDefinitionId,
@@ -289,9 +375,10 @@ function wrapClient(
               return r.body;
             } catch (e) {
               // A late WS failure (proxy severed the socket, reconnect denied) —
-              // fall back to REST for this call.
+              // fall back to REST for this call (auto mode only; forced Falcon
+              // surfaces the error instead).
               const msg = String((e as Error)?.message ?? e);
-              if (msg.includes("falcon closed") || msg.includes("falcon connect failed")) {
+              if (!forced && (msg.includes("falcon closed") || msg.includes("falcon connect failed"))) {
                 // eslint-disable-next-line no-console
                 console.warn(`[@nanobpm/sdk] Falcon call failed (${msg}); retrying via REST.`);
                 return (target as any).createProcessInstance(input, options);
@@ -303,42 +390,76 @@ function wrapClient(
       }
       if (prop === "createJobWorker") {
         return (cfg: any) => {
+          const { onTransportChange: _ignored, ...restCfg } = cfg ?? {};
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
-          const AUTH_FAILED = Symbol("auth-failed");
-          void ensure().catch((e) => {
+          const fail = (e: unknown) => {
             // Make the failure observable through the worker API: start() rejects.
             w.failInit(e);
             // eslint-disable-next-line no-console
             console.error(`[@nanobpm/sdk] job worker could not start: ${(e as Error)?.message ?? e}`);
-            return AUTH_FAILED;
-          }).then(async (t) => {
-            if (t === AUTH_FAILED) return;
-            if (!t) { (target as any).createJobWorker(withRestPollDefault(cfg)); return; }
-            w.bindTransport(t as any);
-            try { await w.start(); }
-            catch (e) {
-              // Credentials rejected (e.g. a terminal reconnect auth failure on a
-              // shared transport): surface it via start(), never mask it with a
-              // silent REST fallback that would also be rejected.
-              if (e instanceof NanoAuthError) {
-                w.failInit(e);
-                // eslint-disable-next-line no-console
-                console.error(`[@nanobpm/sdk] job worker could not start: ${e.message}`);
+          };
+          const toRest = () => {
+            if (w.isStopped || w.hasRestWorker) return;
+            w.attachRestWorker((target as any).createJobWorker(withRestPollDefault(restCfg)));
+          };
+          let attempt = 0;
+          const run = async (): Promise<void> => {
+            for (;;) {
+              if (w.isStopped) return;
+              if (isClosed()) return;
+              let t: any;
+              try {
+                t = await ensure();
+              } catch (e) {
+                fail(e);
                 return;
               }
-              // eslint-disable-next-line no-console
-              console.warn(
-                `[@nanobpm/sdk] Falcon subscribe failed (${(e as Error)?.message ?? e}); ` +
-                  `falling back to REST job worker.`,
-              );
-              (target as any).createJobWorker(withRestPollDefault(cfg));
+              if (w.isStopped) return;
+              if (!t) {
+                if (forced || isClosed()) return;
+                // Auto mode: drain over REST meanwhile, re-probe Falcon later.
+                toRest();
+                if (!o.nextReprobeMs) return; // no re-probe source (embedded)
+                await sleep(Math.max(1, o.nextReprobeMs()));
+                continue;
+              }
+              w.bindTransport(t);
+              try {
+                await w.start();
+                // Falcon subscribed: retire any REST fallback worker.
+                w.attachRestWorker(null);
+                w.setActiveTransport("falcon");
+                return;
+              } catch (e) {
+                // Credentials rejected (e.g. a terminal reconnect auth failure on a
+                // shared transport): surface it via start(), never mask it with a
+                // REST fallback that would also be rejected.
+                if (e instanceof NanoAuthError) { fail(e); return; }
+                const delay = backoffDelay(attempt++, backoff);
+                if (forced) {
+                  // eslint-disable-next-line no-console
+                  console.warn(
+                    `[@nanobpm/sdk] Falcon subscribe failed (${(e as Error)?.message ?? e}); ` +
+                      `CAMUNDA_TRANSPORT=falcon: retrying in ${delay}ms (no REST fallback).`,
+                  );
+                } else {
+                  // eslint-disable-next-line no-console
+                  console.warn(
+                    `[@nanobpm/sdk] Falcon subscribe failed (${(e as Error)?.message ?? e}); ` +
+                      `falling back to REST job worker; retrying Falcon in ${delay}ms.`,
+                  );
+                  toRest();
+                }
+                await sleep(delay);
+              }
             }
-          });
+          };
+          void run();
           return w as any;
         };
       }
       if (prop === "stopAllWorkers") {
-        return () => { onStop?.(); return (target as any).stopAllWorkers(); };
+        return () => { o.onStop?.(); return (target as any).stopAllWorkers(); };
       }
       return Reflect.get(target, prop, receiver);
     },

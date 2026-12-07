@@ -121,20 +121,34 @@ wait indefinitely.
 
 The Falcon upgrade needs a WebSocket. Some infrastructure allows REST but not
 WebSockets — corporate forward proxies, HTTP-only ingress, and some L7 load
-balancers / WAFs. The SDK degrades to REST gracefully in every such case:
+balancers / WAFs. In **auto** mode (the default) the SDK degrades to REST
+gracefully in every such case:
 
 - **Upgrade rejected** (the common case — the proxy answers the `Upgrade` with a
-  normal HTTP response): the socket errors immediately, the client marks Falcon
-  dead for its lifetime, logs a one-time warning, and routes everything through
-  REST.
-- **Upgrade blackholed** (rarer — a transparent proxy completes the WebSocket
-  handshake but no `welcome` frame ever arrives): a **handshake deadline**
-  (`CAMUNDA_NANO_CONNECT_TIMEOUT_MS`, default `5000` ms) rejects the connect with
-  `ConnectTimeoutError` so the client falls back to REST instead of hanging the
-  first request. Set it to `0` to wait indefinitely (legacy behaviour).
+  normal HTTP response): the socket errors immediately, the client logs a warning
+  and routes through REST. The fallback is **not permanent**: Falcon is re-probed
+  with jittered, capped exponential backoff, and job workers that fell back to
+  REST move back to Falcon once it connects.
+- **Upgrade blackholed** (a transparent proxy completes the WebSocket handshake
+  but no `welcome` frame ever arrives — or a saturated gateway is just slow): a
+  **handshake deadline** (`CAMUNDA_NANO_CONNECT_TIMEOUT_MS`, default `15000` ms)
+  rejects the connect with `ConnectTimeoutError` instead of hanging the first
+  request; it is retried like any other failure. Set it to `0` to wait
+  indefinitely.
 - **Mid-session drop** (a proxy severs an established socket): the in-flight
-  `createProcessInstance` retries once over REST; job workers fall back to a REST
-  worker.
+  `createProcessInstance` retries once over REST.
+
+**Forced Falcon** (`CAMUNDA_TRANSPORT=falcon`) **never** falls back to REST: a
+failed connect or worker subscribe is logged and retried with backoff until it
+succeeds (credential rejections still fail fast). Use auto mode if you want a
+REST fallback.
+
+Retry backoff: `CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS` (default `500`) and
+`CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS` (default `30000`).
+
+Workers expose the transport they are draining over as
+`worker.activeTransport` (`"pending" | "falcon" | "rest"`), and accept an
+`onTransportChange(transport)` callback in their config.
 
 ### Job command acknowledgement
 

@@ -13,6 +13,21 @@ export interface NanoJobWorkerConfig {
   fetchVariables?: string[];
   jobHandler: (job: any) => Promise<typeof JobActionReceipt> | typeof JobActionReceipt;
   autoStart?: boolean;
+  /** Called whenever the worker's active transport changes (see {@link NanoJobWorker.activeTransport}). */
+  onTransportChange?: (transport: ActiveTransport) => void;
+}
+
+/**
+ * Which transport a worker is currently draining jobs over:
+ * - `pending`: not yet bound (detection / Falcon connect in progress or retrying);
+ * - `falcon`: subscribed over the Falcon WebSocket;
+ * - `rest`: delegated to an upstream REST polling worker (auto-mode fallback).
+ */
+export type ActiveTransport = "pending" | "falcon" | "rest";
+
+/** Minimal surface of the upstream REST JobWorker used as a fallback. */
+interface RestWorkerLike {
+  stop?: () => void;
 }
 
 export class NanoJobWorker {
@@ -41,8 +56,50 @@ export class NanoJobWorker {
    * stop().
    */
   private creditsSynced = false;
+  private active: ActiveTransport = "pending";
+  private restWorker: RestWorkerLike | null = null;
   readonly jobType: string;
   readonly name: string;
+
+  /** The transport this worker currently drains jobs over. */
+  get activeTransport(): ActiveTransport {
+    return this.active;
+  }
+
+  /** True once stop()/close() was called (and no later start()). */
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+
+  /** @internal Record the active transport and notify the listener on change. */
+  setActiveTransport(t: ActiveTransport): void {
+    if (this.active === t) return;
+    this.active = t;
+    try {
+      this.cfg.onTransportChange?.(t);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(`[@nanobpm/sdk] onTransportChange listener threw:`, err);
+    }
+  }
+
+  /**
+   * @internal Delegate job draining to an upstream REST worker (auto-mode
+   * fallback). Passing null stops and detaches the current REST worker (e.g.
+   * when the worker moves back to Falcon).
+   */
+  attachRestWorker(rest: RestWorkerLike | null): void {
+    if (this.restWorker && this.restWorker !== rest) {
+      try { this.restWorker.stop?.(); } catch { /* ignore */ }
+    }
+    this.restWorker = rest;
+    if (rest) this.setActiveTransport("rest");
+  }
+
+  /** @internal True while an upstream REST worker drains jobs for this worker. */
+  get hasRestWorker(): boolean {
+    return this.restWorker !== null;
+  }
 
   constructor(transport: FalconTransport | null, cfg: NanoJobWorkerConfig) {
     this.transport = transport;
@@ -221,6 +278,10 @@ export class NanoJobWorker {
     this.subscribePromise = null;
     this.creditsSynced = false;
     this.transport?.unsubscribe(this.jobType);
+    if (this.restWorker) {
+      try { this.restWorker.stop?.(); } catch { /* ignore */ }
+      this.restWorker = null;
+    }
   }
   close(): void {
     this.stop();

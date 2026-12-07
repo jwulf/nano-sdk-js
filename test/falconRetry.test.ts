@@ -1,0 +1,180 @@
+// Forced Falcon (CAMUNDA_TRANSPORT=falcon) must never fall back to REST: a
+// handshake timeout or subscribe failure is retried with backoff. Auto mode may
+// fall back, but must re-probe and move workers back to Falcon.
+// https://github.com/jwulf/nano-sdk-js/issues/20
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket, WebSocketServer } from "ws";
+
+import { _clearDetectionCache } from "../src/detect.js";
+import { backoffDelay, createCamundaClient } from "../src/index.js";
+import { FalconTransport } from "../src/transport.js";
+
+interface Gw {
+  restAddress: string;
+  wsConnections: () => number;
+  subscribes: () => number;
+  restActivations: () => number;
+  close: () => Promise<void>;
+}
+
+/** Mock Nano gateway: the first `stallFirst` WS connections never get `welcome`. */
+function startGateway(stallFirst: number): Promise<Gw> {
+  return new Promise((resolve) => {
+    let conns = 0;
+    let subs = 0;
+    let activations = 0;
+    const http: Server = createServer((req, res) => {
+      if (req.url?.endsWith("/v2/topology")) {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ nano: { engine: "nanobpmn", falconPath: "/falcon" } }));
+        return;
+      }
+      if (req.url?.includes("/jobs/activation")) {
+        activations += 1;
+        res.setHeader("content-type", "application/json");
+        // Hold the long poll briefly so the REST worker doesn't spin.
+        setTimeout(() => res.end(JSON.stringify({ jobs: [] })), 50);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    const wss = new WebSocketServer({ server: http });
+    const sockets: WebSocket[] = [];
+    wss.on("connection", (ws) => {
+      conns += 1;
+      sockets.push(ws);
+      ws.on("message", (data) => {
+        try {
+          if (JSON.parse(String(data)).type === "subscribe") subs += 1;
+        } catch { /* ignore */ }
+      });
+      if (conns > stallFirst) {
+        ws.send(JSON.stringify({ type: "welcome", submissionCredits: 8, heartbeatMs: 0 }));
+      }
+    });
+    http.listen(0, "127.0.0.1", () => {
+      const { port } = http.address() as AddressInfo;
+      resolve({
+        restAddress: `http://127.0.0.1:${port}`,
+        wsConnections: () => conns,
+        subscribes: () => subs,
+        restActivations: () => activations,
+        close: () =>
+          new Promise<void>((done) => {
+            for (const s of sockets) s.terminate();
+            http.closeAllConnections?.();
+            wss.close(() => http.close(() => done()));
+          }),
+      });
+    });
+  });
+}
+
+async function waitFor(pred: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const cfg = (gw: Gw, transport: "falcon" | "auto") => ({
+  config: {
+    CAMUNDA_AUTH_STRATEGY: "NONE" as const,
+    CAMUNDA_REST_ADDRESS: gw.restAddress,
+    CAMUNDA_TRANSPORT: transport,
+    CAMUNDA_NANO_CONNECT_TIMEOUT_MS: 60,
+    CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS: 20,
+    CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS: 80,
+  },
+});
+
+let gw: Gw | undefined;
+let client: any;
+beforeEach(() => {
+  _clearDetectionCache();
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  try { client?.stopAllWorkers(); } catch { /* ignore */ }
+  client = undefined;
+  await gw?.close();
+  gw = undefined;
+});
+
+describe("backoffDelay", () => {
+  it("is jittered, exponential and capped", () => {
+    const b = { baseDelayMs: 100, maxDelayMs: 1000 };
+    for (let i = 0; i < 50; i++) {
+      const d0 = backoffDelay(0, b);
+      expect(d0).toBeGreaterThanOrEqual(50);
+      expect(d0).toBeLessThanOrEqual(100);
+      const d10 = backoffDelay(10, b);
+      expect(d10).toBeGreaterThanOrEqual(500);
+      expect(d10).toBeLessThanOrEqual(1000);
+    }
+  });
+});
+
+describe("forced Falcon (CAMUNDA_TRANSPORT=falcon)", () => {
+  it("retries a stalled handshake and ends up on Falcon, never activating over REST", async () => {
+    gw = await startGateway(3);
+    client = createCamundaClient(cfg(gw, "falcon"));
+    const seen: string[] = [];
+    const w = client.createJobWorker({
+      jobType: "j",
+      jobHandler: async () => undefined,
+      onTransportChange: (t: string) => seen.push(t),
+    });
+    expect(w.activeTransport).toBe("pending");
+    await waitFor(() => w.activeTransport === "falcon");
+    expect(gw.wsConnections()).toBeGreaterThanOrEqual(4);
+    await waitFor(() => gw!.subscribes() >= 1);
+    expect(seen).toEqual(["falcon"]);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(gw.restActivations()).toBe(0);
+  });
+
+  it("retries a failed subscribe without creating a REST worker", async () => {
+    gw = await startGateway(0);
+    const orig = FalconTransport.prototype.subscribe;
+    let calls = 0;
+    vi.spyOn(FalconTransport.prototype, "subscribe").mockImplementation(function (this: FalconTransport, sub) {
+      calls += 1;
+      if (calls <= 2) return Promise.reject(new Error("subscribe boom"));
+      return orig.call(this, sub);
+    });
+    client = createCamundaClient(cfg(gw, "falcon"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => w.activeTransport === "falcon");
+    expect(calls).toBe(3);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(gw.restActivations()).toBe(0);
+  });
+});
+
+describe("auto mode", () => {
+  it("falls back to REST on a transient failure, then returns to Falcon after the re-probe", async () => {
+    gw = await startGateway(1);
+    client = createCamundaClient(cfg(gw, "auto"));
+    const seen: string[] = [];
+    const w = client.createJobWorker({
+      jobType: "j",
+      jobHandler: async () => undefined,
+      onTransportChange: (t: string) => seen.push(t),
+    });
+    await waitFor(() => w.activeTransport === "falcon");
+    expect(seen).toEqual(["rest", "falcon"]);
+    await waitFor(() => gw!.subscribes() >= 1);
+    // The REST fallback worker was retired: activations stop growing.
+    await new Promise((r) => setTimeout(r, 120));
+    const n = gw.restActivations();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(gw.restActivations()).toBe(n);
+  });
+});
