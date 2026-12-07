@@ -420,9 +420,14 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** Resolve with `p`, or with null as soon as `signal` aborts (p keeps running). */
-function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+/** @internal */
+export function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T | null> {
   if (!signal) return p;
-  if (signal.aborted) return Promise.resolve(null);
+  if (signal.aborted) {
+    // Abandoned: keep observing p so a late rejection is never unhandled.
+    p.catch(() => {});
+    return Promise.resolve(null);
+  }
   return new Promise<T | null>((resolve, reject) => {
     const onAbort = () => resolve(null);
     signal.addEventListener("abort", onAbort, { once: true });
