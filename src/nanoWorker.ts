@@ -58,6 +58,10 @@ export class NanoJobWorker {
   private creditsSynced = false;
   private active: ActiveTransport = "pending";
   private restWorker: RestWorkerLike | null = null;
+  /** Aborted by stop(); replaced by the next start(). Cancels pending connect/backoff waits. */
+  private stopCtl = new AbortController();
+  /** Called by start() while no transport is bound, to (re)drive initialization. */
+  private restartHook: (() => void) | null = null;
   readonly jobType: string;
   readonly name: string;
 
@@ -69,6 +73,16 @@ export class NanoJobWorker {
   /** True once stop()/close() was called (and no later start()). */
   get isStopped(): boolean {
     return this.stopped;
+  }
+
+  /** @internal Aborted when this worker is stopped (fresh signal after each start()). */
+  get stopSignal(): AbortSignal {
+    return this.stopCtl.signal;
+  }
+
+  /** @internal Register the initializer to resume when start() finds no bound transport. */
+  setRestartHook(hook: (() => void) | null): void {
+    this.restartHook = hook;
   }
 
   /** @internal Record the active transport and notify the listener on change. */
@@ -138,7 +152,13 @@ export class NanoJobWorker {
     if (this.initError) throw this.initError;
     this.stopped = false;
     this.startRequested = true;
-    if (this.transport === null) return; // deferred until bindTransport()
+    if (this.stopCtl.signal.aborted) this.stopCtl = new AbortController();
+    if (this.transport === null) {
+      // Deferred until bindTransport(). Resume the initializer if it already
+      // exited (e.g. a stopped REST-fallback worker being restarted).
+      this.restartHook?.();
+      return;
+    }
     // A transport whose reconnect hit a terminal auth failure is closed for
     // good: a (re)start must reject, not resolve from a stale subscription.
     const authErr = this.transport.terminalAuthError;
@@ -278,6 +298,7 @@ export class NanoJobWorker {
     this.subscribePromise = null;
     this.creditsSynced = false;
     this.transport?.unsubscribe(this.jobType);
+    this.stopCtl.abort();
     if (this.restWorker) {
       try { this.restWorker.stop?.(); } catch { /* ignore */ }
       this.restWorker = null;

@@ -11,7 +11,7 @@ import {
 import { detectNano, normalizeBase, type NanoInfo } from "./detect.js";
 import { FalconTransport, DEFAULT_JOB_COMMAND_RETRY, type JobCommandRetryPolicy } from "./transport.js";
 import { EmbeddedTransport, type EmbeddedHost } from "./embedded.js";
-import { NanoJobWorker } from "./nanoWorker.js";
+import { NanoJobWorker, type ActiveTransport } from "./nanoWorker.js";
 import { resolveBearer, authHeaders, redactToken, NanoAuthError } from "./auth.js";
 import { withRestPollDefault, wrapRestPollDefault } from "./restPollDefault.js";
 
@@ -33,6 +33,27 @@ export { NanoAuthError, BearerConfigError } from "./auth.js";
 
 /** auto: upgrade only on Nano. falcon: force. rest: never upgrade. embedded: in-process μ-nano. */
 export type NanoTransport = "auto" | "falcon" | "rest" | "embedded";
+
+type BaseClient = ReturnType<typeof createCamundaClientBase>;
+type UpstreamJobWorkerConfig = Parameters<BaseClient["createJobWorker"]>[0];
+type UpstreamJobWorker = ReturnType<BaseClient["createJobWorker"]>;
+
+/** Job worker config accepted by the Nano client: upstream config plus transport reporting. */
+export type NanoClientJobWorkerConfig = UpstreamJobWorkerConfig & {
+  /** Called whenever the worker's active transport changes. */
+  onTransportChange?: (transport: ActiveTransport) => void;
+};
+
+/** Job worker returned by the Nano client: upstream surface plus its active transport. */
+export type NanoClientJobWorker = UpstreamJobWorker & {
+  /** The transport this worker currently drains jobs over. */
+  readonly activeTransport: ActiveTransport;
+};
+
+/** The client returned by {@link createCamundaClient}. */
+export type NanoCamundaClient = Omit<BaseClient, "createJobWorker"> & {
+  createJobWorker(cfg: NanoClientJobWorkerConfig): NanoClientJobWorker;
+};
 
 type UpstreamOpts = NonNullable<Parameters<typeof createCamundaClientBase>[0]>;
 type UpstreamConfig = NonNullable<UpstreamOpts extends { config?: infer C } ? C : never>;
@@ -181,12 +202,12 @@ function baseFrom(restAddress: string): string {
  * to the Falcon protocol when connected to a Nano server (overridable via the
  * CAMUNDA_TRANSPORT config: "auto" | "falcon" | "rest").
  */
-export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCamundaClientBase> {
+export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
   const { token: bearerToken, upstreamOpts } = resolveBearer(opts);
   const client = createCamundaClientBase(upstreamOpts as any);
   const headers = authHeaders(bearerToken);
   const mode = resolveMode(opts);
-  if (mode === "rest") return wrapRestPollDefault(client);
+  if (mode === "rest") return wrapRestPollDefault(client) as unknown as NanoCamundaClient;
 
   // Embedded (ADR 0005): bind the in-process μ-nano host directly — no detection,
   // no socket. The host is the loopback "Nano gateway in the same process".
@@ -226,7 +247,11 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
     );
   };
 
-  /** One dial attempt (coalesced across concurrent callers). Rejects on failure. */
+  /**
+   * One dial attempt, coalesced across concurrent callers. Failure accounting
+   * (failure count, auto-mode cooldown, warning) happens here, once per shared
+   * dial — never once per caller awaiting it.
+   */
   const dialOnce = (): Promise<FalconTransport> => {
     if (transport) return Promise.resolve(transport);
     if (inflight) return inflight;
@@ -236,6 +261,11 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
         await t.connect();
       } catch (e) {
         try { t.close(); } catch { /* ignore */ }
+        if (!(e instanceof NanoAuthError) && !forced) {
+          const delay = backoffDelay(failures++, backoff);
+          downUntil = Date.now() + delay;
+          warn(e, `falling back to REST; re-probing Falcon in ${delay}ms. Set CAMUNDA_FORCE_REST=1 to skip Falcon detection.`);
+        }
         throw e;
       }
       if (closed) { t.close(); throw new Error("falcon closed: client stopped"); }
@@ -247,8 +277,33 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
     return inflight;
   };
 
-  const ensure = async (): Promise<FalconTransport | null> => {
-    if (closed) return null;
+  // Forced Falcon: ONE shared retry loop (one backoff sequence) that every
+  // waiting caller awaits. It stops once no caller is waiting any more.
+  let forcedLoop: Promise<FalconTransport | null> | null = null;
+  let forcedWaiters = 0;
+  const runForcedLoop = (): Promise<FalconTransport | null> => {
+    if (forcedLoop) return forcedLoop;
+    forcedLoop = (async () => {
+      for (;;) {
+        if (closed) return null;
+        try {
+          return await dialOnce();
+        } catch (e) {
+          if (e instanceof NanoAuthError) throw e;
+          if (closed) return null;
+          const delay = backoffDelay(failures++, backoff);
+          warn(e, `CAMUNDA_TRANSPORT=falcon: retrying in ${delay}ms (no REST fallback).`);
+          await sleep(delay);
+          if (transport) return transport;
+          if (forcedWaiters === 0) return null; // every waiter gave up (e.g. workers stopped)
+        }
+      }
+    })().finally(() => { forcedLoop = null; });
+    return forcedLoop;
+  };
+
+  const ensure = async (signal?: AbortSignal): Promise<FalconTransport | null> => {
+    if (closed || signal?.aborted) return null;
     if (nano === undefined) {
       nano = forced
         ? { engine: "nanobpmn", falconPath: "/falcon" }
@@ -263,25 +318,20 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
         return await dialOnce();
       } catch (e) {
         if (e instanceof NanoAuthError) throw e;
-        const delay = backoffDelay(failures++, backoff);
-        downUntil = Date.now() + delay;
-        warn(e, `falling back to REST; re-probing Falcon in ${delay}ms. Set CAMUNDA_FORCE_REST=1 to skip Falcon detection.`);
         return null;
       }
     }
-    // Forced Falcon: never fall back to REST. Retry with jittered, capped backoff.
-    for (;;) {
-      try {
-        return await dialOnce();
-      } catch (e) {
-        if (e instanceof NanoAuthError) throw e;
-        if (closed) return null;
-        const delay = backoffDelay(failures++, backoff);
-        warn(e, `CAMUNDA_TRANSPORT=falcon: retrying in ${delay}ms (no REST fallback).`);
-        await sleep(delay);
-        if (closed) return null;
-        if (transport) return transport;
+    // Forced Falcon: never fall back to REST. Await the shared retry loop; a
+    // caller's abort (its worker stopped) releases only that caller.
+    forcedWaiters += 1;
+    try {
+      for (;;) {
+        const t = await raceAbort(runForcedLoop(), signal);
+        if (t || closed || signal?.aborted) return t;
+        // The loop ended because it briefly had no waiters: start a fresh one.
       }
+    } finally {
+      forcedWaiters -= 1;
     }
   };
   return wrapClient(client, ensure, {
@@ -312,11 +362,28 @@ export function backoffDelay(attempt: number, b: FalconBackoff): number {
   return Math.max(1, Math.round(exp / 2 + Math.random() * (exp / 2)));
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((r) => {
-    const t = setTimeout(r, ms);
+    if (signal?.aborted) return r();
+    const done = () => { clearTimeout(t); signal?.removeEventListener("abort", done); r(); };
+    const t = setTimeout(done, ms);
     // Retry/backoff timers must never keep the host process alive.
     (t as any)?.unref?.();
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Resolve with `p`, or with null as soon as `signal` aborts (p keeps running). */
+function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+    );
   });
 }
 
@@ -334,14 +401,14 @@ interface WrapOptions {
  *  a Nano transport (falcon or embedded) when `ensure` yields one. */
 function wrapClient(
   client: ReturnType<typeof createCamundaClientBase>,
-  ensure: () => Promise<{ createInstance: Function; subscribe: Function; close: Function } | null>,
+  ensure: (signal?: AbortSignal) => Promise<{ createInstance: Function; subscribe: Function; close: Function } | null>,
   wopts: WrapOptions | (() => void) = {},
-): ReturnType<typeof createCamundaClientBase> {
+): NanoCamundaClient {
   const o: WrapOptions = typeof wopts === "function" ? { onStop: wopts } : wopts;
   const forced = o.forced ?? false;
   const backoff = o.backoff ?? DEFAULT_FALCON_RETRY;
   const isClosed = o.isClosed ?? (() => false);
-  return new Proxy(client, {
+  return new Proxy(client as unknown as NanoCamundaClient, {
     get(target, prop, receiver) {
       if (prop === "createProcessInstance") {
         return (input: any, options?: any) => {
@@ -394,6 +461,9 @@ function wrapClient(
           const { onTransportChange: _ignored, ...restCfg } = cfg ?? {};
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
           const fail = (e: unknown) => {
+            // A terminal failure (e.g. NanoAuthError on a re-probe) retires the
+            // worker entirely, including any REST fallback already draining.
+            w.stop();
             // Make the failure observable through the worker API: start() rejects.
             w.failInit(e);
             // eslint-disable-next-line no-console
@@ -404,30 +474,43 @@ function wrapClient(
             w.attachRestWorker((target as any).createJobWorker(withRestPollDefault(restCfg)));
           };
           let attempt = 0;
-          const run = async (): Promise<void> => {
+          let running = false;
+          let rerun = false;
+          const loop = async (): Promise<void> => {
+            try { await loopBody(); } finally {
+              running = false;
+              // A start() that landed while the loop was exiting: resume.
+              if (rerun) { rerun = false; if (!w.isStopped && !isClosed() && w.activeTransport !== "falcon") run(); }
+            }
+          };
+          const loopBody = async (): Promise<void> => {
             for (;;) {
               if (w.isStopped) return;
               if (isClosed()) return;
+              // Re-read each iteration: a stop()+start() replaces the signal.
+              const signal = w.stopSignal;
               let t: any;
               try {
-                t = await ensure();
+                t = await ensure(signal);
               } catch (e) {
                 fail(e);
                 return;
               }
               if (w.isStopped) return;
               if (!t) {
+                if (signal.aborted) continue; // stopped and restarted meanwhile
                 if (forced || isClosed()) return;
                 // Auto mode: drain over REST meanwhile, re-probe Falcon later.
                 toRest();
                 const next = o.nextReprobeMs?.();
                 if (next === undefined) return; // nothing to re-probe (embedded / non-Nano gateway)
-                await sleep(Math.max(1, next));
+                await sleep(Math.max(1, next), signal);
                 continue;
               }
               w.bindTransport(t);
               try {
                 await w.start();
+                if (w.isStopped) return;
                 // Falcon subscribed: retire any REST fallback worker.
                 w.attachRestWorker(null);
                 w.setActiveTransport("falcon");
@@ -452,11 +535,19 @@ function wrapClient(
                   );
                   toRest();
                 }
-                await sleep(delay);
+                await sleep(delay, w.stopSignal);
               }
             }
           };
-          void run();
+          const run = (): void => {
+            if (running) { rerun = true; return; }
+            running = true;
+            void loop();
+          };
+          // start() on a worker with no bound transport (e.g. restarting a
+          // stopped REST-fallback worker) resumes initialization.
+          w.setRestartHook(() => { if (!isClosed()) run(); });
+          run();
           return w as any;
         };
       }

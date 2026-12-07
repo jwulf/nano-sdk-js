@@ -151,7 +151,11 @@ Retry backoff: `CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS` (default `500`) and
 
 Workers expose the transport they are draining over as
 `worker.activeTransport` (`"pending" | "falcon" | "rest"`), and accept an
-`onTransportChange(transport)` callback in their config.
+`onTransportChange(transport)` callback in their config (both are typed on the
+client returned by `createCamundaClient`; workers of a `CAMUNDA_TRANSPORT=rest`
+client always report `"rest"`). Concurrent callers share one connection retry
+sequence; stopping a worker cancels its wait, and `start()` after `stop()`
+resumes it (including a REST-fallback worker).
 
 ### Job command acknowledgement
 

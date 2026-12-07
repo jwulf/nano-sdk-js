@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "noEmit": true },
-  "include": ["src", "test/bearerTyping.test.ts"]
+  "include": ["src", "test/bearerTyping.test.ts", "test/transportTyping.test.ts"]
 }

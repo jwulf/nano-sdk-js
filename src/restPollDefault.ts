@@ -49,8 +49,16 @@ export function wrapRestPollDefault(
       if (prop === "createJobWorker") {
         let wrapper = boundCache.get(prop);
         if (wrapper === undefined) {
-          wrapper = (cfg: RestJobWorkerConfig) =>
-            (target as any).createJobWorker(withRestPollDefault(cfg));
+          wrapper = (cfg: RestJobWorkerConfig) => {
+            // REST-only client: workers always drain over REST. Report it via
+            // the same `activeTransport` surface the Falcon-capable client has.
+            const { onTransportChange: _ignored, ...restCfg } = (cfg ?? {}) as any;
+            const w = (target as any).createJobWorker(withRestPollDefault(restCfg));
+            if (w && typeof w === "object" && !("activeTransport" in w)) {
+              Object.defineProperty(w, "activeTransport", { value: "rest", enumerable: false, configurable: true });
+            }
+            return w;
+          };
           boundCache.set(prop, wrapper);
         }
         return wrapper;

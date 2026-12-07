@@ -10,6 +10,7 @@ import { WebSocket, WebSocketServer } from "ws";
 
 import { _clearDetectionCache } from "../src/detect.js";
 import { backoffDelay, createCamundaClient } from "../src/index.js";
+import { NanoAuthError } from "../src/auth.js";
 import { FalconTransport } from "../src/transport.js";
 
 interface Gw {
@@ -189,5 +190,76 @@ describe("auto mode", () => {
     const oneMs = timer.mock.calls.filter((c) => c[1] === 1).length;
     expect(oneMs).toBeLessThan(5);
     expect(gw.wsConnections()).toBe(0);
+  });
+});
+
+describe("shared retry and worker lifecycle", () => {
+  const dialWarnings = () =>
+    (console.warn as any).mock.calls.filter((c: unknown[]) => String(c[0]).includes("Falcon transport unavailable")).length;
+
+  it("forced mode: concurrent workers share one backoff sequence per failed dial", async () => {
+    gw = await startGateway(2);
+    client = createCamundaClient(cfg(gw, "falcon"));
+    const ws = Array.from({ length: 8 }, (_, i) =>
+      client.createJobWorker({ jobType: `j${i}`, jobHandler: async () => undefined }));
+    await waitFor(() => ws.every((w) => w.activeTransport === "falcon"));
+    // Two stalled dials -> two failures/backoffs, not two per worker.
+    expect(gw.wsConnections()).toBe(3);
+    expect(dialWarnings()).toBe(2);
+  });
+
+  it("auto mode: a coalesced failed dial is counted once", async () => {
+    gw = await startGateway(1);
+    client = createCamundaClient(cfg(gw, "auto"));
+    const ws = Array.from({ length: 8 }, (_, i) =>
+      client.createJobWorker({ jobType: `j${i}`, jobHandler: async () => undefined }));
+    await waitFor(() => ws.every((w) => w.activeTransport === "falcon"));
+    expect(dialWarnings()).toBe(1);
+  });
+
+  it("stopping a worker cancels its forced-mode connection retries", async () => {
+    gw = await startGateway(1_000_000);
+    client = createCamundaClient(cfg(gw, "falcon"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => gw!.wsConnections() >= 2);
+    w.stop();
+    await new Promise((r) => setTimeout(r, 250));
+    const n = gw.wsConnections();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(gw.wsConnections()).toBe(n);
+  });
+
+  it("a terminal auth error on re-probe retires the REST fallback worker", async () => {
+    gw = await startGateway(0);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let calls = 0;
+    vi.spyOn(FalconTransport.prototype, "connect").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("falcon connect failed: boom");
+      throw new NanoAuthError("rejected", 401);
+    });
+    client = createCamundaClient(cfg(gw, "auto"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => calls >= 2);
+    await waitFor(() => w.isStopped);
+    expect(w.hasRestWorker).toBe(false);
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    await new Promise((r) => setTimeout(r, 150));
+    const n = gw.restActivations();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(gw.restActivations()).toBe(n);
+  });
+
+  it("restarting a REST-fallback worker on a non-Nano gateway resumes REST draining", async () => {
+    gw = await startGateway(0, false);
+    client = createCamundaClient(cfg(gw, "auto"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => w.activeTransport === "rest" && gw!.restActivations() >= 1);
+    w.stop();
+    expect(w.hasRestWorker).toBe(false);
+    await w.start();
+    await waitFor(() => w.hasRestWorker);
+    const n = gw.restActivations();
+    await waitFor(() => gw!.restActivations() > n);
   });
 });
