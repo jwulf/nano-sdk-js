@@ -40,6 +40,27 @@ describe("shared slot accounting across transports", () => {
     expect(grants).toEqual([1]);
   });
 
+  it("an unawaited REST job action holds the slot until it settles", async () => {
+    const grants: number[] = [];
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: (_t: string, n: number) => grants.push(n),
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    let settle!: () => void;
+    const action = new Promise<void>((r) => { settle = r; });
+    const rest = w.trackExternalJob((track) => { track(action); return "done"; });
+    w.bindTransport(fake);
+    await w.startInternal();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(grants).toEqual([]);
+    settle();
+    expect(await rest).toBe("done");
+    expect(grants).toEqual([1]);
+  });
+
   it("a REST job from a restarted delegate waits for a slot held by the previous delegate", async () => {
     const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
     let finish!: () => void;

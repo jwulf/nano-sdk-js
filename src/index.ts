@@ -433,6 +433,23 @@ interface WrapOptions {
   onStop?: () => void;
 }
 
+/** Proxy a REST job so every promise its methods return (complete/fail/...)
+ *  is reported to `track`, even when the handler does not await it. */
+function trackJobActions(job: any, track: (p: unknown) => void): any {
+  if (!job || typeof job !== "object") return job;
+  return new Proxy(job, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, receiver);
+      if (typeof v !== "function") return v;
+      return function (this: unknown, ...args: unknown[]) {
+        const r = v.apply(this === receiver ? target : this, args);
+        track(r);
+        return r;
+      };
+    },
+  });
+}
+
 /** Wrap an upstream client, upgrading createProcessInstance + createJobWorker to
  *  a Nano transport (falcon or embedded) when `ensure` yields one. */
 function wrapClient(
@@ -518,7 +535,7 @@ function wrapClient(
             // subscribes with only the free slots (never exceeding the limit).
             const handler = restCfg.jobHandler;
             const tracked = typeof handler === "function"
-              ? { ...restCfg, jobHandler: (job: any) => w.trackExternalJob(() => handler(job)) }
+              ? { ...restCfg, jobHandler: (job: any) => w.trackExternalJob((track) => handler(trackJobActions(job, track))) }
               : restCfg;
             w.attachRestWorker((target as any).createJobWorker(withRestPollDefault(tracked)));
           };

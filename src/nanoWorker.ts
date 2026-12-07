@@ -320,7 +320,18 @@ export class NanoJobWorker {
    * inside this worker's slot accounting, so both transports share one
    * maxParallelJobs budget.
    */
-  async trackExternalJob<T>(run: () => T | Promise<T>): Promise<T> {
+  async trackExternalJob<T>(run: (track: (p: unknown) => void) => T | Promise<T>): Promise<T> {
+    // Job actions (complete/fail/...) the handler starts but does not await
+    // still hold the slot until they settle, so a free credit is never
+    // advertised while a REST command is pending.
+    const pending = new Set<PromiseLike<unknown>>();
+    const track = (p: unknown): void => {
+      if (p && typeof (p as any).then === "function") {
+        const pl = p as PromiseLike<unknown>;
+        pending.add(pl);
+        pl.then(() => pending.delete(pl), () => pending.delete(pl));
+      }
+    };
     // Admission control: a restarted REST delegate starts with a full local
     // budget while handlers from the previous delegate (or Falcon) may still
     // hold slots, so wait for a free shared slot before running.
@@ -353,8 +364,9 @@ export class NanoJobWorker {
       this.inFlight += 1;
     }
     try {
-      return await run();
+      return await run(track);
     } finally {
+      while (pending.size > 0) await Promise.allSettled([...pending]);
       this.release();
     }
   }
