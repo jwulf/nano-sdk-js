@@ -119,4 +119,27 @@ describe("shared slot accounting across transports", () => {
     await w.trackExternalJob(() => { ran = true; });
     expect(ran).toBe(true);
   });
+  it("a REST job queued behind an unused Falcon reservation reclaims it after a grace", async () => {
+    const prev = NanoJobWorker.RESERVATION_RECLAIM_MS;
+    NanoJobWorker.RESERVATION_RECLAIM_MS = 20;
+    try {
+      const fake: any = {
+        terminalAuthError: null,
+        subscribe: async (s: any) => { s.availableCredits(); },
+        unsubscribe: () => undefined,
+        grantCredits: () => undefined,
+      };
+      const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+      w.bindTransport(fake);
+      await w.startInternal(); // the single slot is now reserved for Falcon
+      let ran = false;
+      const rest = w.trackExternalJob(() => { ran = true; });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(ran).toBe(false);
+      await rest; // Falcon never delivers: the reservation is reclaimed
+      expect(ran).toBe(true);
+    } finally {
+      NanoJobWorker.RESERVATION_RECLAIM_MS = prev;
+    }
+  });
 });

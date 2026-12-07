@@ -35,6 +35,8 @@ export class NanoJobWorker {
   private cfg: NanoJobWorkerConfig;
   private credits: number;
   /** Jobs received and not yet settled (handler running or command awaiting ack). */
+  /** @internal Grace before a queued REST job reclaims an unused Falcon reservation. */
+  static RESERVATION_RECLAIM_MS = 1000;
   private inFlight = 0;
   private stopped = false;
   /** A start() was requested while transport was still null; replay it on bind. */
@@ -277,7 +279,27 @@ export class NanoJobWorker {
     // hold slots, so wait for a free shared slot before running.
     if (this.inFlight + this.falconOutstanding >= this.credits || this.slotWaiters.length > 0) {
       // release() transfers its slot to us (inFlight already counts it).
-      await new Promise<void>((r) => this.slotWaiters.push(r));
+      await new Promise<void>((r) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const admit = () => { if (timer) clearTimeout(timer); r(); };
+        this.slotWaiters.push(admit);
+        // An unused Falcon reservation must not strand an already-activated REST
+        // job until its lock expires (nothing would release it if Falcon never
+        // delivers). After a short grace, reclaim one reservation if a real slot
+        // is free. Falcon still holds that credit, so a late Falcon delivery can
+        // transiently exceed maxParallelJobs by the number of reclaimed slots;
+        // that bounded overcommit is preferable to a stalled activated job.
+        if (this.inFlight < this.credits) {
+          timer = setTimeout(() => {
+            const i = this.slotWaiters.indexOf(admit);
+            if (i < 0 || this.inFlight >= this.credits) return;
+            this.slotWaiters.splice(i, 1);
+            this.falconOutstanding = Math.max(0, this.falconOutstanding - 1);
+            this.inFlight += 1;
+            r();
+          }, NanoJobWorker.RESERVATION_RECLAIM_MS);
+        }
+      });
     } else {
       this.inFlight += 1;
     }

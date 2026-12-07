@@ -444,6 +444,7 @@ function wrapClient(
   const forced = o.forced ?? false;
   const backoff = o.backoff ?? DEFAULT_FALCON_RETRY;
   const isClosed = o.isClosed ?? (() => false);
+  const wrappedWorkers = new Set<NanoJobWorker>();
   return new Proxy(client as unknown as NanoCamundaClient, {
     get(target, prop, receiver) {
       if (prop === "createProcessInstance") {
@@ -496,6 +497,7 @@ function wrapClient(
         return (cfg: any) => {
           const { onTransportChange: _ignored, ...restCfg } = cfg ?? {};
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
+          wrappedWorkers.add(w);
           const fail = (e: unknown) => {
             // A terminal failure (e.g. NanoAuthError on a re-probe) retires the
             // worker entirely, including any REST fallback already draining.
@@ -600,7 +602,14 @@ function wrapClient(
         };
       }
       if (prop === "stopAllWorkers") {
-        return () => { o.onStop?.(); return (target as any).stopAllWorkers(); };
+        return () => {
+          o.onStop?.();
+          // Wrapped workers are not registered upstream: stop them here so their
+          // re-probe / subscribe-retry backoff sleeps are aborted promptly.
+          for (const w of wrappedWorkers) { try { w.stop(); } catch { /* ignore */ } }
+          wrappedWorkers.clear();
+          return (target as any).stopAllWorkers();
+        };
       }
       return Reflect.get(target, prop, receiver);
     },
