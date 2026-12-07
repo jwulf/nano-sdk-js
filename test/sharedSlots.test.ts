@@ -53,4 +53,28 @@ describe("shared slot accounting across transports", () => {
     await second;
     expect(secondRan).toBe(true);
   });
+
+  it("a slot freed to a queued REST job is not also granted to Falcon", async () => {
+    const grants: number[] = [];
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: (_t: string, n: number) => grants.push(n),
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    let finish1!: () => void;
+    let finish2!: () => void;
+    const first = w.trackExternalJob(() => new Promise<void>((r) => { finish1 = r; }));
+    const second = w.trackExternalJob(() => new Promise<void>((r) => { finish2 = r; }));
+    w.bindTransport(fake);
+    await w.startInternal();
+    finish1();
+    await first;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(grants).toEqual([]);
+    finish2();
+    await second;
+    expect(grants).toEqual([1]);
+  });
 });

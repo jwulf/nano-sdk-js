@@ -226,10 +226,15 @@ export class NanoJobWorker {
    * processing it, so Nano-side unacknowledged commands can briefly exceed it.
    */
   private release(): void {
-    this.inFlight = Math.max(0, this.inFlight - 1);
-    // Wake one REST-delivered job waiting for a shared slot.
+    // Hand the freed slot directly to one queued REST-delivered job: the slot
+    // stays counted in inFlight and no credit is returned to Falcon, so a
+    // promotion with a queued REST job can never exceed maxParallelJobs.
     const next = this.slotWaiters.shift();
-    if (next) next();
+    if (next) {
+      next();
+      return;
+    }
+    this.inFlight = Math.max(0, this.inFlight - 1);
     // After stop() the gateway must not be offered more work: a pushed job
     // would be silently dropped (there is no local handler any more).
     // Before the subscription has read its initial free slots (e.g. during a
@@ -257,10 +262,12 @@ export class NanoJobWorker {
     // Admission control: a restarted REST delegate starts with a full local
     // budget while handlers from the previous delegate (or Falcon) may still
     // hold slots, so wait for a free shared slot before running.
-    while (this.inFlight >= this.credits) {
+    if (this.inFlight >= this.credits || this.slotWaiters.length > 0) {
+      // release() transfers its slot to us (inFlight already counts it).
       await new Promise<void>((r) => this.slotWaiters.push(r));
+    } else {
+      this.inFlight += 1;
     }
-    this.inFlight += 1;
     try {
       return await run();
     } finally {
