@@ -223,7 +223,7 @@ export class NanoJobWorker {
     // Share a single in-flight promise so racing callers coalesce onto one
     // attempt instead of relying on a synchronous flag set before the await.
     if (this.subscribePromise !== null) return this.subscribePromise;
-    this.subscribePromise = this.transport
+    const attempt: Promise<void> = this.transport
       .subscribe({
         jobType: this.jobType,
         worker: this.name,
@@ -245,16 +245,25 @@ export class NanoJobWorker {
         // Do not wedge the worker as "subscribed" on failure: clear the shared
         // promise so a later start() can retry, and rethrow so awaiting callers
         // (including the proxy's fallback-to-REST catch) observe the error.
-        this.subscribePromise = null;
         // The snapshot (if taken) was never honoured: un-reserve it.
         this.creditsSynced = false;
         this.falconOutstanding = 0;
         this.reclaimedDebt = 0;
         this.overcommitDebt = 0;
+        if (this.subscribePromise === attempt) this.subscribePromise = null;
         this.admitWaiters();
         throw err;
+      })
+      .then(() => {
+        // Direct (unwrapped) workers publish Falcon themselves once subscribed;
+        // wrapped workers (restartHook set) leave promotion to the wrapper.
+        // Skip attempts cancelled by stop() (or superseded by a later start()).
+        if (this.restartHook === null && !this.stopped && this.subscribePromise === attempt) {
+          this.setActiveTransport("falcon");
+        }
       });
-    return this.subscribePromise;
+    this.subscribePromise = attempt;
+    return attempt;
   }
 
   /**
