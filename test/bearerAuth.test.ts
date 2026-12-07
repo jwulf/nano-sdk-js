@@ -265,6 +265,25 @@ describe("BEARER on the wire", () => {
     t.close();
   });
 
+  it("a wrapped (restart-hooked) worker restart after a terminal auth failure rejects start()", async () => {
+    gw = await startGateway(TOKEN);
+    const { FalconTransport } = await import("../src/transport.js");
+    const { NanoJobWorker } = await import("../src/nanoWorker.js");
+    const t = new FalconTransport(gw.restAddress, "/falcon", undefined, 2000, { authorization: `Bearer ${TOKEN}` });
+    const w = new NanoJobWorker(t, { jobType: "j", jobHandler: async () => undefined as any, autoStart: false });
+    const hook = vi.fn();
+    await w.start();
+    w.setRestartHook(hook);
+    gw.setToken("rotated");
+    gw.dropClients();
+    await vi.waitFor(() => expect(t.terminalAuthError).toBeInstanceOf(NanoAuthError));
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    w.stop();
+    await expect(w.start()).rejects.toBeInstanceOf(NanoAuthError);
+    expect(hook).not.toHaveBeenCalled();
+    t.close();
+  });
+
   it("a worker on a transport already auth-failed rejects start() instead of falling back to REST", async () => {
     gw = await startGateway(TOKEN);
     const err = vi.spyOn(console, "error").mockImplementation(() => {});

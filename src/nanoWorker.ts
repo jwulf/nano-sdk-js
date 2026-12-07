@@ -181,6 +181,14 @@ export class NanoJobWorker {
   async start(): Promise<void> {
     if (this.initError) throw this.initError;
     if (this.restartHook) {
+      // A transport closed by a terminal auth failure must make (re)start reject
+      // synchronously, exactly as for unwrapped workers, instead of resolving
+      // and surfacing the error only later via failInit.
+      const authErr = this.transport?.terminalAuthError;
+      if (authErr) {
+        this.subscribePromise = null;
+        throw authErr;
+      }
       // Wrapped workers always (re)start through the initializer, which retries
       // until subscribed. This includes a stopped worker that was on Falcon:
       // a single direct subscribe attempt here would bypass the retry/fallback
