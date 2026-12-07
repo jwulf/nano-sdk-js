@@ -314,4 +314,36 @@ describe("round-3 review fixes", () => {
     await w.start();
     await waitFor(() => w.activeTransport === "falcon");
   });
+
+  it("restarting a worker that was on Falcon retries a failed resubscribe instead of idling as falcon", async () => {
+    gw = await startGateway(0);
+    client = createCamundaClient(cfg(gw, "falcon"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => w.activeTransport === "falcon");
+    let calls = 0;
+    const orig = FalconTransport.prototype.subscribe;
+    vi.spyOn(FalconTransport.prototype, "subscribe").mockImplementation(function (this: any, ...a: any[]) {
+      calls += 1;
+      if (calls <= 2) return Promise.reject(new Error("subscribe boom"));
+      return (orig as any).apply(this, a);
+    });
+    w.stop();
+    await w.start();
+    await waitFor(() => calls >= 1);
+    // A failed resubscribe must not leave it reporting "falcon" while idle.
+    await waitFor(() => calls >= 3);
+    await waitFor(() => w.activeTransport === "falcon");
+  });
+
+  it("restarting an auto-mode worker that was on Falcon falls back to REST when resubscribe fails", async () => {
+    gw = await startGateway(0);
+    client = createCamundaClient(cfg(gw, "auto"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => w.activeTransport === "falcon");
+    vi.spyOn(FalconTransport.prototype, "subscribe").mockImplementation(() => Promise.reject(new Error("boom")));
+    w.stop();
+    await w.start();
+    await waitFor(() => w.activeTransport === "rest");
+    await waitFor(() => gw!.restActivations() >= 1);
+  });
 });

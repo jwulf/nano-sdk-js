@@ -180,10 +180,11 @@ export class NanoJobWorker {
 
   async start(): Promise<void> {
     if (this.initError) throw this.initError;
-    if (this.restartHook && this.active !== "falcon") {
-      // Falcon promotion not completed (no transport yet, or bound but still
-      // pending / on REST): resume the initializer, which retries until
-      // subscribed, rather than attempting a single subscription here.
+    if (this.restartHook) {
+      // Wrapped workers always (re)start through the initializer, which retries
+      // until subscribed. This includes a stopped worker that was on Falcon:
+      // a single direct subscribe attempt here would bypass the retry/fallback
+      // loop and, on failure, leave it idle while still reporting "falcon".
       this.resetForStart();
       this.restartHook();
       return;

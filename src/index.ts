@@ -546,7 +546,7 @@ function wrapClient(
             try { await loopBody(); } finally {
               running = false;
               // A start() that landed while the loop was exiting: resume.
-              if (rerun) { rerun = false; if (!w.isStopped && !isClosed() && w.activeTransport !== "falcon") run(); }
+              if (rerun) { rerun = false; if (!w.isStopped && !isClosed()) run(); }
             }
           };
           const loopBody = async (): Promise<void> => {
@@ -592,6 +592,8 @@ function wrapClient(
                 if (e instanceof NanoAuthError) { fail(e); return; }
                 const delay = backoffDelay(attempt++, backoff);
                 if (forced) {
+                  // Not draining while we retry: never keep reporting a stale "falcon".
+                  w.setActiveTransport("pending");
                   // eslint-disable-next-line no-console
                   console.warn(
                     `[@nanobpm/sdk] Falcon subscribe failed (${(e as Error)?.message ?? e}); ` +
