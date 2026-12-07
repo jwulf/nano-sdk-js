@@ -77,4 +77,46 @@ describe("shared slot accounting across transports", () => {
     await second;
     expect(grants).toEqual([1]);
   });
+
+  it("a REST delivery after the Falcon snapshot waits for a slot offered to Falcon", async () => {
+    let sub: any;
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { sub = s; s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: () => undefined,
+    };
+    let falconDone!: () => void;
+    const w = new NanoJobWorker(null, {
+      jobType: "j", maxParallelJobs: 1, autoStart: false,
+      jobHandler: (job: any) => new Promise<void>((r) => { falconDone = () => { void job.complete().then(() => r()); }; }) as any,
+    });
+    fake.completeJob = async () => undefined;
+    w.bindTransport(fake);
+    await w.startInternal();
+    let restRan = false;
+    const rest = w.trackExternalJob(() => { restRan = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(restRan).toBe(false);
+    sub.onJob({ jobKey: "1", retries: 3 });
+    await new Promise((r) => setTimeout(r, 0));
+    falconDone();
+    await rest;
+    expect(restRan).toBe(true);
+  });
+
+  it("a failed Falcon subscribe releases its reservation to queued REST jobs", async () => {
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { s.availableCredits(); throw new Error("boom"); },
+      unsubscribe: () => undefined,
+      grantCredits: () => undefined,
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    w.bindTransport(fake);
+    await expect(w.startInternal()).rejects.toThrow("boom");
+    let ran = false;
+    await w.trackExternalJob(() => { ran = true; });
+    expect(ran).toBe(true);
+  });
 });

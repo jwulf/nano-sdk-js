@@ -58,6 +58,12 @@ export class NanoJobWorker {
   private creditsSynced = false;
   /** REST-delivered jobs waiting for a free shared slot (see trackExternalJob). */
   private slotWaiters: Array<() => void> = [];
+  /**
+   * Slots offered to Falcon (initial snapshot + granted credits) that have not
+   * yet been used by a pushed job. REST admission counts them as taken, so a
+   * REST delivery can never consume a slot the gateway may still push into.
+   */
+  private falconOutstanding = 0;
   private active: ActiveTransport = "pending";
   private restWorker: RestWorkerLike | null = null;
   /** Aborted by stop(); replaced by the next start(). Cancels pending connect/backoff waits. */
@@ -201,7 +207,9 @@ export class NanoJobWorker {
         credits: this.credits,
         availableCredits: () => {
           this.creditsSynced = true;
-          return this.credits - this.inFlight;
+          const free = Math.max(0, this.credits - this.inFlight);
+          this.falconOutstanding = free;
+          return free;
         },
         timeoutMs: this.cfg.jobTimeoutMs ?? 60_000,
         fetchVariables: this.cfg.fetchVariables ?? null,
@@ -212,6 +220,10 @@ export class NanoJobWorker {
         // promise so a later start() can retry, and rethrow so awaiting callers
         // (including the proxy's fallback-to-REST catch) observe the error.
         this.subscribePromise = null;
+        // The snapshot (if taken) was never honoured: un-reserve it.
+        this.creditsSynced = false;
+        this.falconOutstanding = 0;
+        this.admitWaiters();
         throw err;
       });
     return this.subscribePromise;
@@ -246,6 +258,7 @@ export class NanoJobWorker {
       // command's own outcome (e.g. JobCommandOutcomeUnknownError).
       try {
         this.transport?.grantCredits(this.jobType, 1);
+        this.falconOutstanding += 1;
       } catch (err) {
         // eslint-disable-next-line no-console
         console.warn(`[@nanobpm/sdk] failed to return job credit for '${this.jobType}':`, err);
@@ -262,7 +275,7 @@ export class NanoJobWorker {
     // Admission control: a restarted REST delegate starts with a full local
     // budget while handlers from the previous delegate (or Falcon) may still
     // hold slots, so wait for a free shared slot before running.
-    if (this.inFlight >= this.credits || this.slotWaiters.length > 0) {
+    if (this.inFlight + this.falconOutstanding >= this.credits || this.slotWaiters.length > 0) {
       // release() transfers its slot to us (inFlight already counts it).
       await new Promise<void>((r) => this.slotWaiters.push(r));
     } else {
@@ -272,6 +285,14 @@ export class NanoJobWorker {
       return await run();
     } finally {
       this.release();
+    }
+  }
+
+  /** Admit queued REST jobs into slots freed by dropping Falcon reservations. */
+  private admitWaiters(): void {
+    while (this.slotWaiters.length > 0 && this.inFlight + this.falconOutstanding < this.credits) {
+      this.inFlight += 1;
+      this.slotWaiters.shift()!();
     }
   }
 
@@ -313,6 +334,7 @@ export class NanoJobWorker {
   private async dispatch(raw: JobFrame): Promise<void> {
     if (this.stopped) return;
     this.inFlight += 1;
+    this.falconOutstanding = Math.max(0, this.falconOutstanding - 1);
     const { job, hasActed, settled } = this.enrich(raw);
     try {
       await this.cfg.jobHandler(job);
@@ -347,12 +369,15 @@ export class NanoJobWorker {
     this.startRequested = false;
     this.subscribePromise = null;
     this.creditsSynced = false;
+    this.falconOutstanding = 0;
     this.transport?.unsubscribe(this.jobType);
     this.stopCtl.abort();
     if (this.restWorker) {
       try { this.restWorker.stop?.(); } catch { /* ignore */ }
       this.restWorker = null;
     }
+    // Already-delivered REST jobs waiting only on Falcon reservations may run.
+    this.admitWaiters();
   }
   close(): void {
     this.stop();

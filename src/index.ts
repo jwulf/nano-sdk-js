@@ -292,6 +292,9 @@ export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
   // waiting caller awaits. It stops once no caller is waiting any more.
   let forcedLoop: Promise<FalconTransport | null> | null = null;
   let forcedWaiters = 0;
+  // Cancels the shared backoff timer once the last waiter leaves, so a
+  // referenced timer never keeps a process alive after all workers stopped.
+  let forcedBackoffCtl: AbortController | null = null;
   const runForcedLoop = (): Promise<FalconTransport | null> => {
     if (forcedLoop) return forcedLoop;
     forcedLoop = (async () => {
@@ -304,7 +307,19 @@ export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
           if (closed) return null;
           const delay = backoffDelay(failures++, backoff);
           warn(e, `CAMUNDA_TRANSPORT=falcon: retrying in ${delay}ms (no REST fallback).`);
-          await sleep(delay, clientCtl.signal);
+          if (forcedWaiters === 0) return null;
+          const ctl = new AbortController();
+          forcedBackoffCtl = ctl;
+          // Node 18 lacks AbortSignal.any: link client close manually.
+          const onClose = () => ctl.abort();
+          clientCtl.signal.addEventListener("abort", onClose, { once: true });
+          if (clientCtl.signal.aborted) ctl.abort();
+          try {
+            await sleep(delay, ctl.signal);
+          } finally {
+            clientCtl.signal.removeEventListener("abort", onClose);
+            forcedBackoffCtl = null;
+          }
           if (closed) return null;
           if (transport) return transport;
           if (forcedWaiters === 0) return null; // every waiter gave up (e.g. workers stopped)
@@ -345,6 +360,7 @@ export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
       }
     } finally {
       forcedWaiters -= 1;
+      if (forcedWaiters === 0) forcedBackoffCtl?.abort();
     }
   };
   return wrapClient(client, ensure, {
@@ -386,8 +402,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return r();
     const done = () => { clearTimeout(t); signal?.removeEventListener("abort", done); r(); };
     const t = setTimeout(done, ms);
-    // Retry/backoff timers must never keep the host process alive.
-    (t as any)?.unref?.();
+    // Referenced on purpose: in forced-Falcon mode this timer may be the only
+    // handle keeping a standalone worker alive during an outage. Every caller
+    // passes a stop/close signal that clears it, so stop() releases the process.
     signal?.addEventListener("abort", done, { once: true });
   });
 }
