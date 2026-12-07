@@ -34,9 +34,9 @@ export class NanoJobWorker {
   private transport: FalconTransport | null;
   private cfg: NanoJobWorkerConfig;
   private credits: number;
-  /** Jobs received and not yet settled (handler running or command awaiting ack). */
   /** @internal Grace before a queued REST job reclaims an unused Falcon reservation. */
   static RESERVATION_RECLAIM_MS = 1000;
+  /** Jobs received and not yet settled (handler running or command awaiting ack). */
   private inFlight = 0;
   private stopped = false;
   /** A start() was requested while transport was still null; replay it on bind. */
