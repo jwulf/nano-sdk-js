@@ -550,7 +550,22 @@ function wrapClient(
             // subscribes with only the free slots (never exceeding the limit).
             const handler = restCfg.jobHandler;
             const tracked = typeof handler === "function"
-              ? { ...restCfg, jobHandler: (job: any) => w.trackExternalJob((track) => handler(trackJobActions(job, track))) }
+              ? {
+                  ...restCfg,
+                  jobHandler: (job: any) => {
+                    // Lock deadline: activation (now) + jobTimeoutMs, tightened by
+                    // the broker-reported deadline when present.
+                    const timeoutMs = typeof restCfg.jobTimeoutMs === "number" ? restCfg.jobTimeoutMs : 60_000;
+                    let lockDeadline = Date.now() + timeoutMs;
+                    const d = Number(job?.deadline);
+                    if (Number.isFinite(d) && d > 0) lockDeadline = Math.min(lockDeadline, d);
+                    return w.trackExternalJob((track) => handler(trackJobActions(job, track)), {
+                      lockDeadline,
+                      // Free the upstream worker's own slot without any command.
+                      onExpired: () => job?.ignore?.(),
+                    });
+                  },
+                }
               : restCfg;
             w.attachRestWorker((target as any).createJobWorker(withRestPollDefault(tracked)));
           };

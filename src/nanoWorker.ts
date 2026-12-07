@@ -36,6 +36,12 @@ export class NanoJobWorker {
   private credits: number;
   /** @internal Grace before a queued REST job reclaims an unused Falcon reservation. */
   static RESERVATION_RECLAIM_MS = 1000;
+  /** @internal Margin before a REST job's lock deadline: min(1s, 10% of the remaining lock). */
+  static lockSafetyMargin(remainingMs: number): number {
+    return Math.min(1000, Math.max(0, remainingMs) * 0.1);
+  }
+  /** REST jobs dropped because their lock expired before a shared slot was free. */
+  expiredBeforeStart = 0;
   /** Jobs received and not yet settled (handler running or command awaiting ack). */
   private inFlight = 0;
   private stopped = false;
@@ -334,7 +340,10 @@ export class NanoJobWorker {
    * inside this worker's slot accounting, so both transports share one
    * maxParallelJobs budget.
    */
-  async trackExternalJob<T>(run: (track: (p: unknown) => void) => T | Promise<T>): Promise<T> {
+  async trackExternalJob<T>(
+    run: (track: (p: unknown) => void) => T | Promise<T>,
+    opts: { lockDeadline?: number; onExpired?: () => unknown } = {},
+  ): Promise<T | undefined> {
     // Job actions (complete/fail/...) the handler starts but does not await
     // still hold the slot until they settle, so a free credit is never
     // advertised while a REST command is pending.
@@ -346,15 +355,45 @@ export class NanoJobWorker {
         pl.then(() => pending.delete(pl), () => pending.delete(pl));
       }
     };
+    // The REST job's lock expires at lockDeadline; past (deadline - margin) the
+    // broker may re-activate it elsewhere, so the handler must never start.
+    const deadline = opts.lockDeadline;
+    const cutoff = typeof deadline === "number" && Number.isFinite(deadline)
+      ? deadline - NanoJobWorker.lockSafetyMargin(deadline - Date.now())
+      : Infinity;
+    const expire = (): undefined => {
+      // eslint-disable-next-line no-console
+      console.warn(`[@nanobpm/sdk] REST job for '${this.jobType}' expired before a slot was free; dropped (it will re-activate).`);
+      this.expiredBeforeStart += 1;
+      try {
+        const r = opts.onExpired?.();
+        if (r && typeof (r as any).catch === "function") (r as Promise<unknown>).catch(() => undefined);
+      } catch { /* ignore */ }
+      return undefined;
+    };
+    if (Date.now() >= cutoff) return expire();
     // Admission control: a restarted REST delegate starts with a full local
     // budget while handlers from the previous delegate (or Falcon) may still
     // hold slots, so wait for a free shared slot before running.
     if (this.inFlight + this.falconOutstanding >= this.credits || this.slotWaiters.length > 0) {
       // release() transfers its slot to us (inFlight already counts it).
-      await new Promise<void>((r) => {
+      const admitted = await new Promise<boolean>((r) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const admit = () => { if (timer) clearTimeout(timer); r(); };
+        let lockTimer: ReturnType<typeof setTimeout> | undefined;
+        const clear = () => { if (timer) clearTimeout(timer); if (lockTimer) clearTimeout(lockTimer); };
+        const admit = () => { clear(); r(true); };
         this.slotWaiters.push(admit);
+        // Never wait past the lock deadline: give up the queue position (no
+        // slot was taken) and drop the job locally.
+        if (cutoff !== Infinity) {
+          lockTimer = setTimeout(() => {
+            const i = this.slotWaiters.indexOf(admit);
+            if (i < 0) return;
+            this.slotWaiters.splice(i, 1);
+            clear();
+            r(false);
+          }, Math.max(0, cutoff - Date.now()));
+        }
         // An unused Falcon reservation must not strand an already-activated REST
         // job until its lock expires (nothing would release it if Falcon never
         // delivers). After a short grace, reclaim one reservation if a real slot
@@ -370,10 +409,17 @@ export class NanoJobWorker {
             this.falconOutstanding = Math.max(0, this.falconOutstanding - 1);
             if (this.creditsSynced) this.reclaimedDebt += 1;
             this.inFlight += 1;
-            r();
+            clear();
+            r(true);
           }, NanoJobWorker.RESERVATION_RECLAIM_MS);
         }
       });
+      if (!admitted) return expire();
+      if (Date.now() >= cutoff) {
+        // Granted too late (e.g. timers delayed): hand the slot back unused.
+        this.release();
+        return expire();
+      }
     } else {
       this.inFlight += 1;
     }
