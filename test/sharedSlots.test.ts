@@ -142,4 +142,55 @@ describe("shared slot accounting across transports", () => {
       NanoJobWorker.RESERVATION_RECLAIM_MS = prev;
     }
   });
+
+  const reclaimSetup = async () => {
+    const grants: number[] = [];
+    let sub: any;
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { sub = s; s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: (_t: string, n: number) => grants.push(n),
+      completeJob: async () => undefined,
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async (job: any) => job.complete(), autoStart: false });
+    w.bindTransport(fake);
+    await w.startInternal();
+    return { w, grants, sub: () => sub };
+  };
+
+  it("a reclaimed credit is not re-granted when the REST job finishes (no persistent overcommit)", async () => {
+    const prev = NanoJobWorker.RESERVATION_RECLAIM_MS;
+    NanoJobWorker.RESERVATION_RECLAIM_MS = 10;
+    try {
+      const { w, grants, sub } = await reclaimSetup();
+      await w.trackExternalJob(() => undefined);
+      expect(grants).toEqual([]); // gateway still holds the reclaimed credit
+      // Falcon later uses that credit; its completion returns exactly one.
+      sub().onJob({ jobKey: "1", retries: 3 });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(grants).toEqual([1]);
+    } finally {
+      NanoJobWorker.RESERVATION_RECLAIM_MS = prev;
+    }
+  });
+
+  it("a late Falcon push into a reclaimed credit is repaid by dropping one grant", async () => {
+    const prev = NanoJobWorker.RESERVATION_RECLAIM_MS;
+    NanoJobWorker.RESERVATION_RECLAIM_MS = 10;
+    try {
+      const { w, grants, sub } = await reclaimSetup();
+      let finish!: () => void;
+      const rest = w.trackExternalJob(() => new Promise<void>((r) => { finish = r; }));
+      await new Promise((r) => setTimeout(r, 20)); // reclaimed
+      sub().onJob({ jobKey: "1", retries: 3 }); // overcommit: 2 in flight
+      await new Promise((r) => setTimeout(r, 5));
+      finish();
+      await rest;
+      // Two slots freed, but the window must return to 1 credit, not 2.
+      expect(grants).toEqual([1]);
+    } finally {
+      NanoJobWorker.RESERVATION_RECLAIM_MS = prev;
+    }
+  });
 });

@@ -498,6 +498,10 @@ function wrapClient(
           const { onTransportChange: _ignored, ...restCfg } = cfg ?? {};
           const w = new NanoJobWorker(null, { ...cfg, autoStart: false });
           wrappedWorkers.add(w);
+          // Track only live workers: a stopped/failed worker is dropped (so a
+          // long-lived client does not retain replaced workers) and re-added on
+          // restart so stopAllWorkers() still reaches it.
+          w.setLifecycleHooks({ onStop: () => wrappedWorkers.delete(w), onStart: () => wrappedWorkers.add(w) });
           const fail = (e: unknown) => {
             // A terminal failure (e.g. NanoAuthError on a re-probe) retires the
             // worker entirely, including any REST fallback already draining.
@@ -606,7 +610,7 @@ function wrapClient(
           o.onStop?.();
           // Wrapped workers are not registered upstream: stop them here so their
           // re-probe / subscribe-retry backoff sleeps are aborted promptly.
-          for (const w of wrappedWorkers) { try { w.stop(); } catch { /* ignore */ } }
+          for (const w of [...wrappedWorkers]) { try { w.stop(); } catch { /* ignore */ } }
           wrappedWorkers.clear();
           return (target as any).stopAllWorkers();
         };

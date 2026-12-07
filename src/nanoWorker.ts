@@ -66,6 +66,21 @@ export class NanoJobWorker {
    * REST delivery can never consume a slot the gateway may still push into.
    */
   private falconOutstanding = 0;
+  /**
+   * Falcon credits reclaimed for REST jobs that the gateway still holds. The
+   * next freed slot repays one instead of granting a new credit, so a reclaim
+   * never permanently widens the gateway's credit window. Reset whenever a
+   * fresh subscription snapshot (or stop) re-bases the window.
+   */
+  private reclaimedDebt = 0;
+  /**
+   * Reclaimed credits the gateway later used to push a job (an overcommit).
+   * The next freed slot is simply dropped (no grant, no reservation), bringing
+   * the window back to maxParallelJobs.
+   */
+  private overcommitDebt = 0;
+  /** @internal Lifecycle listeners (registry bookkeeping for wrapped clients). */
+  private lifecycle: { onStop?: () => void; onStart?: () => void } = {};
   private active: ActiveTransport = "pending";
   private restWorker: RestWorkerLike | null = null;
   /** Aborted by stop(); replaced by the next start(). Cancels pending connect/backoff waits. */
@@ -93,6 +108,11 @@ export class NanoJobWorker {
   /** @internal Register the initializer to resume when start() finds no bound transport. */
   setRestartHook(hook: (() => void) | null): void {
     this.restartHook = hook;
+  }
+
+  /** @internal Observe stop()/start() so an owner registry can drop stopped workers. */
+  setLifecycleHooks(hooks: { onStop?: () => void; onStart?: () => void }): void {
+    this.lifecycle = hooks;
   }
 
   /** @internal Record the active transport and notify the listener on change. */
@@ -174,6 +194,7 @@ export class NanoJobWorker {
   private resetForStart(): void {
     this.stopped = false;
     this.startRequested = true;
+    this.lifecycle.onStart?.();
     if (this.stopCtl.signal.aborted) this.stopCtl = new AbortController();
   }
 
@@ -211,6 +232,9 @@ export class NanoJobWorker {
           this.creditsSynced = true;
           const free = Math.max(0, this.credits - this.inFlight);
           this.falconOutstanding = free;
+          this.reclaimedDebt = 0;
+          // Slots already overcommitted must not be re-granted when they free.
+          this.overcommitDebt = Math.max(0, this.inFlight - this.credits);
           return free;
         },
         timeoutMs: this.cfg.jobTimeoutMs ?? 60_000,
@@ -225,6 +249,8 @@ export class NanoJobWorker {
         // The snapshot (if taken) was never honoured: un-reserve it.
         this.creditsSynced = false;
         this.falconOutstanding = 0;
+        this.reclaimedDebt = 0;
+        this.overcommitDebt = 0;
         this.admitWaiters();
         throw err;
       });
@@ -254,6 +280,18 @@ export class NanoJobWorker {
     // Before the subscription has read its initial free slots (e.g. during a
     // restart's pending connect), the freed slot is counted by that read, so
     // granting here too would let the gateway exceed maxParallelJobs.
+    if (!this.stopped && this.creditsSynced && this.reclaimedDebt > 0) {
+      // The gateway still holds a credit we reclaimed for a REST job: this
+      // freed slot repays it (it becomes a Falcon reservation again) instead
+      // of granting a new credit, keeping the window at maxParallelJobs.
+      this.reclaimedDebt -= 1;
+      this.falconOutstanding += 1;
+      return;
+    }
+    if (!this.stopped && this.creditsSynced && this.overcommitDebt > 0) {
+      this.overcommitDebt -= 1;
+      return;
+    }
     if (!this.stopped && this.creditsSynced) {
       // Never let a credit-send failure (e.g. a dead socket) escape: release()
       // runs in the action's `finally`, so a throw here would replace the
@@ -287,7 +325,8 @@ export class NanoJobWorker {
         // job until its lock expires (nothing would release it if Falcon never
         // delivers). After a short grace, reclaim one reservation if a real slot
         // is free. Falcon still holds that credit, so a late Falcon delivery can
-        // transiently exceed maxParallelJobs by the number of reclaimed slots;
+        // transiently exceed maxParallelJobs by the number of reclaimed slots
+        // (reclaimedDebt suppresses the replacement grant, so it never persists);
         // that bounded overcommit is preferable to a stalled activated job.
         if (this.inFlight < this.credits) {
           timer = setTimeout(() => {
@@ -295,6 +334,7 @@ export class NanoJobWorker {
             if (i < 0 || this.inFlight >= this.credits) return;
             this.slotWaiters.splice(i, 1);
             this.falconOutstanding = Math.max(0, this.falconOutstanding - 1);
+            if (this.creditsSynced) this.reclaimedDebt += 1;
             this.inFlight += 1;
             r();
           }, NanoJobWorker.RESERVATION_RECLAIM_MS);
@@ -356,6 +396,11 @@ export class NanoJobWorker {
   private async dispatch(raw: JobFrame): Promise<void> {
     if (this.stopped) return;
     this.inFlight += 1;
+    if (this.falconOutstanding === 0 && this.reclaimedDebt > 0) {
+      // Falcon pushed into a credit we had reclaimed: it is now consumed.
+      this.reclaimedDebt -= 1;
+      this.overcommitDebt += 1;
+    }
     this.falconOutstanding = Math.max(0, this.falconOutstanding - 1);
     const { job, hasActed, settled } = this.enrich(raw);
     try {
@@ -392,6 +437,9 @@ export class NanoJobWorker {
     this.subscribePromise = null;
     this.creditsSynced = false;
     this.falconOutstanding = 0;
+    this.reclaimedDebt = 0;
+    this.overcommitDebt = 0;
+    this.lifecycle.onStop?.();
     this.transport?.unsubscribe(this.jobType);
     this.stopCtl.abort();
     if (this.restWorker) {
