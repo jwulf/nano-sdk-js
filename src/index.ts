@@ -287,7 +287,8 @@ export function createCamundaClient(opts?: AnyOpts): ReturnType<typeof createCam
   return wrapClient(client, ensure, {
     forced,
     backoff,
-    nextReprobeMs: () => Math.max(0, downUntil - Date.now()),
+    // undefined = nothing to re-probe (not a Nano gateway): stay on REST.
+    nextReprobeMs: () => (nano === null ? undefined : Math.max(0, downUntil - Date.now())),
     isClosed: () => closed,
     onStop: () => { closed = true; transport?.close(); },
   });
@@ -324,7 +325,7 @@ interface WrapOptions {
   forced?: boolean;
   backoff?: FalconBackoff;
   /** Auto mode: ms until the next Falcon re-probe is allowed. */
-  nextReprobeMs?: () => number;
+  nextReprobeMs?: () => number | undefined;
   isClosed?: () => boolean;
   onStop?: () => void;
 }
@@ -419,8 +420,9 @@ function wrapClient(
                 if (forced || isClosed()) return;
                 // Auto mode: drain over REST meanwhile, re-probe Falcon later.
                 toRest();
-                if (!o.nextReprobeMs) return; // no re-probe source (embedded)
-                await sleep(Math.max(1, o.nextReprobeMs()));
+                const next = o.nextReprobeMs?.();
+                if (next === undefined) return; // nothing to re-probe (embedded / non-Nano gateway)
+                await sleep(Math.max(1, next));
                 continue;
               }
               w.bindTransport(t);

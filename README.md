@@ -140,7 +140,10 @@ gracefully in every such case:
 
 **Forced Falcon** (`CAMUNDA_TRANSPORT=falcon`) **never** falls back to REST: a
 failed connect or worker subscribe is logged and retried with backoff until it
-succeeds (credential rejections still fail fast). Use auto mode if you want a
+succeeds (credential rejections still fail fast). This includes
+`createProcessInstance`: while the gateway is unreachable the call does not
+error, it waits (with no deadline) until a connection is established or the
+client is stopped. Use auto mode if you want a
 REST fallback.
 
 Retry backoff: `CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS` (default `500`) and

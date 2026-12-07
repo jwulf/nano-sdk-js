@@ -21,7 +21,7 @@ interface Gw {
 }
 
 /** Mock Nano gateway: the first `stallFirst` WS connections never get `welcome`. */
-function startGateway(stallFirst: number): Promise<Gw> {
+function startGateway(stallFirst: number, isNano = true): Promise<Gw> {
   return new Promise((resolve) => {
     let conns = 0;
     let subs = 0;
@@ -29,7 +29,7 @@ function startGateway(stallFirst: number): Promise<Gw> {
     const http: Server = createServer((req, res) => {
       if (req.url?.endsWith("/v2/topology")) {
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ nano: { engine: "nanobpmn", falconPath: "/falcon" } }));
+        res.end(JSON.stringify(isNano ? { nano: { engine: "nanobpmn", falconPath: "/falcon" } } : { brokers: [] }));
         return;
       }
       if (req.url?.includes("/jobs/activation")) {
@@ -176,5 +176,18 @@ describe("auto mode", () => {
     const n = gw.restActivations();
     await new Promise((r) => setTimeout(r, 200));
     expect(gw.restActivations()).toBe(n);
+  });
+
+  it("stays on REST without busy-looping against a non-Nano gateway", async () => {
+    gw = await startGateway(0, false);
+    client = createCamundaClient(cfg(gw, "auto"));
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => w.activeTransport === "rest");
+    await new Promise((r) => setTimeout(r, 200));
+    // A run() loop re-checking every 1ms would schedule ~200 1ms timers.
+    const oneMs = timer.mock.calls.filter((c) => c[1] === 1).length;
+    expect(oneMs).toBeLessThan(5);
+    expect(gw.wsConnections()).toBe(0);
   });
 });
