@@ -1,3 +1,10 @@
+## [1.3.2](https://github.com/jwulf/nano-sdk-js/compare/v1.3.1...v1.3.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **falcon:** forced Falcon never falls back to REST; auto mode re-probes ([#21](https://github.com/jwulf/nano-sdk-js/issues/21)) ([e85288e](https://github.com/jwulf/nano-sdk-js/commit/e85288edd5bde3e9d9bc3581b4de173677850533)), closes [#20](https://github.com/jwulf/nano-sdk-js/issues/20)
+
 ## [1.3.1](https://github.com/jwulf/nano-sdk-js/compare/v1.3.0...v1.3.1) (2026-12-06)
 
 
