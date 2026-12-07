@@ -39,4 +39,18 @@ describe("shared slot accounting across transports", () => {
     await rest;
     expect(grants).toEqual([1]);
   });
+
+  it("a REST job from a restarted delegate waits for a slot held by the previous delegate", async () => {
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    let finish!: () => void;
+    const first = w.trackExternalJob(() => new Promise<void>((r) => { finish = r; }));
+    let secondRan = false;
+    const second = w.trackExternalJob(() => { secondRan = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(secondRan).toBe(false);
+    finish();
+    await first;
+    await second;
+    expect(secondRan).toBe(true);
+  });
 });

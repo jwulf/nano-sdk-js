@@ -56,6 +56,8 @@ export class NanoJobWorker {
    * stop().
    */
   private creditsSynced = false;
+  /** REST-delivered jobs waiting for a free shared slot (see trackExternalJob). */
+  private slotWaiters: Array<() => void> = [];
   private active: ActiveTransport = "pending";
   private restWorker: RestWorkerLike | null = null;
   /** Aborted by stop(); replaced by the next start(). Cancels pending connect/backoff waits. */
@@ -225,6 +227,9 @@ export class NanoJobWorker {
    */
   private release(): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
+    // Wake one REST-delivered job waiting for a shared slot.
+    const next = this.slotWaiters.shift();
+    if (next) next();
     // After stop() the gateway must not be offered more work: a pushed job
     // would be silently dropped (there is no local handler any more).
     // Before the subscription has read its initial free slots (e.g. during a
@@ -249,6 +254,12 @@ export class NanoJobWorker {
    * maxParallelJobs budget.
    */
   async trackExternalJob<T>(run: () => T | Promise<T>): Promise<T> {
+    // Admission control: a restarted REST delegate starts with a full local
+    // budget while handlers from the previous delegate (or Falcon) may still
+    // hold slots, so wait for a free shared slot before running.
+    while (this.inFlight >= this.credits) {
+      await new Promise<void>((r) => this.slotWaiters.push(r));
+    }
     this.inFlight += 1;
     try {
       return await run();

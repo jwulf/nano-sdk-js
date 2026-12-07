@@ -537,6 +537,10 @@ function wrapClient(
               try {
                 await w.startInternal();
                 if (w.isStopped) return;
+                // stop()+start() raced this attempt: it may have resolved without
+                // subscribing, so retry with the fresh signal instead of
+                // reporting "falcon" and leaving the worker idle.
+                if (signal.aborted) continue;
                 // Falcon subscribed: retire any REST fallback worker.
                 w.attachRestWorker(null);
                 w.setActiveTransport("falcon");
