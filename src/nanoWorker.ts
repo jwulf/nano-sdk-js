@@ -246,12 +246,17 @@ export class NanoJobWorker {
         // promise so a later start() can retry, and rethrow so awaiting callers
         // (including the proxy's fallback-to-REST catch) observe the error.
         // The snapshot (if taken) was never honoured: un-reserve it.
-        this.creditsSynced = false;
-        this.falconOutstanding = 0;
-        this.reclaimedDebt = 0;
-        this.overcommitDebt = 0;
-        if (this.subscribePromise === attempt) this.subscribePromise = null;
-        this.admitWaiters();
+        // Only the current attempt owns the credit accounting: a late
+        // rejection from an attempt superseded by stop() + restart must not
+        // wipe the new subscription's state (stop() already reset it).
+        if (this.subscribePromise === attempt) {
+          this.creditsSynced = false;
+          this.falconOutstanding = 0;
+          this.reclaimedDebt = 0;
+          this.overcommitDebt = 0;
+          this.subscribePromise = null;
+          this.admitWaiters();
+        }
         throw err;
       })
       .then(() => {

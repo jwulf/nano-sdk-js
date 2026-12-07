@@ -140,6 +140,33 @@ describe("shared slot accounting across transports", () => {
     await w.trackExternalJob(() => { ran = true; });
     expect(ran).toBe(true);
   });
+  it("a late rejection from a superseded subscribe attempt keeps the restarted attempt's credit accounting", async () => {
+    let failOld!: (e: Error) => void;
+    const oldT: any = {
+      terminalAuthError: null,
+      subscribe: () => new Promise<void>((_r, rej) => { failOld = rej; }),
+      unsubscribe: () => undefined,
+      grantCredits: () => undefined,
+    };
+    const grants: number[] = [];
+    const newT: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: (_j: string, n: number) => { grants.push(n); },
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    w.bindTransport(oldT);
+    const old = w.startInternal();
+    w.stop();
+    w.bindTransport(newT);
+    await w.startInternal();
+    failOld(new Error("stale"));
+    await expect(old).rejects.toThrow("stale");
+    expect((w as any).creditsSynced).toBe(true);
+    expect((w as any).falconOutstanding).toBe(1);
+    expect((w as any).subscribePromise).not.toBeNull();
+  });
   it("a REST job queued behind an unused Falcon reservation reclaims it after a grace", async () => {
     const prev = NanoJobWorker.RESERVATION_RECLAIM_MS;
     NanoJobWorker.RESERVATION_RECLAIM_MS = 20;
