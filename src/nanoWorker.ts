@@ -150,9 +150,27 @@ export class NanoJobWorker {
 
   async start(): Promise<void> {
     if (this.initError) throw this.initError;
+    if (this.restartHook && this.active !== "falcon") {
+      // Falcon promotion not completed (no transport yet, or bound but still
+      // pending / on REST): resume the initializer, which retries until
+      // subscribed, rather than attempting a single subscription here.
+      this.resetForStart();
+      this.restartHook();
+      return;
+    }
+    return this.startInternal();
+  }
+
+  private resetForStart(): void {
     this.stopped = false;
     this.startRequested = true;
     if (this.stopCtl.signal.aborted) this.stopCtl = new AbortController();
+  }
+
+  /** @internal start() without delegating to the restart hook (used by the initializer). */
+  async startInternal(): Promise<void> {
+    if (this.initError) throw this.initError;
+    this.resetForStart();
     if (this.transport === null) {
       // Deferred until bindTransport(). Resume the initializer if it already
       // exited (e.g. a stopped REST-fallback worker being restarted).
@@ -222,6 +240,20 @@ export class NanoJobWorker {
         // eslint-disable-next-line no-console
         console.warn(`[@nanobpm/sdk] failed to return job credit for '${this.jobType}':`, err);
       }
+    }
+  }
+
+  /**
+   * @internal Run a job delivered by another transport (the REST fallback)
+   * inside this worker's slot accounting, so both transports share one
+   * maxParallelJobs budget.
+   */
+  async trackExternalJob<T>(run: () => T | Promise<T>): Promise<T> {
+    this.inFlight += 1;
+    try {
+      return await run();
+    } finally {
+      this.release();
     }
   }
 

@@ -1,0 +1,42 @@
+// REST-fallback jobs share the worker's maxParallelJobs budget, so promotion to
+// Falcon while a REST job is still running never exceeds the limit.
+import { describe, expect, it } from "vitest";
+import { NanoJobWorker } from "../src/nanoWorker.js";
+
+describe("shared slot accounting across transports", () => {
+  it("a Falcon subscription made during an in-flight REST job offers only the free slots", async () => {
+    let offered = -1;
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { offered = s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: () => undefined,
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    let finish!: () => void;
+    const rest = w.trackExternalJob(() => new Promise<void>((r) => { finish = r; }));
+    w.bindTransport(fake);
+    await w.startInternal();
+    expect(offered).toBe(0);
+    finish();
+    await rest;
+  });
+
+  it("a finished REST job returns its slot to the Falcon subscription", async () => {
+    const grants: number[] = [];
+    const fake: any = {
+      terminalAuthError: null,
+      subscribe: async (s: any) => { s.availableCredits(); },
+      unsubscribe: () => undefined,
+      grantCredits: (_t: string, n: number) => grants.push(n),
+    };
+    const w = new NanoJobWorker(null, { jobType: "j", maxParallelJobs: 1, jobHandler: async () => undefined as any, autoStart: false });
+    let finish!: () => void;
+    const rest = w.trackExternalJob(() => new Promise<void>((r) => { finish = r; }));
+    w.bindTransport(fake);
+    await w.startInternal();
+    finish();
+    await rest;
+    expect(grants).toEqual([1]);
+  });
+});

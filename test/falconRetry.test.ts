@@ -263,3 +263,55 @@ describe("shared retry and worker lifecycle", () => {
     await waitFor(() => gw!.restActivations() > n);
   });
 });
+
+describe("round-3 review fixes", () => {
+  it("stopAllWorkers() rejects a forced createProcessInstance stuck in the handshake", async () => {
+    gw = await startGateway(1_000_000);
+    client = createCamundaClient({ config: { ...cfg(gw, "falcon").config, CAMUNDA_NANO_CONNECT_TIMEOUT_MS: 60_000 } });
+    const p = client.createProcessInstance({ processDefinitionId: "p" });
+    const settled = p.then(() => "resolved", (e: Error) => e.message);
+    await waitFor(() => gw!.wsConnections() >= 1);
+    client.stopAllWorkers();
+    const r = await Promise.race([settled, new Promise((res) => setTimeout(() => res("pending"), 1000))]);
+    expect(r).toMatch(/client stopped/);
+  });
+
+  it("stopAllWorkers() cancels the forced retry backoff", async () => {
+    gw = await startGateway(1_000_000);
+    client = createCamundaClient({
+      config: { ...cfg(gw, "falcon").config, CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS: 60_000, CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS: 60_000 },
+    });
+    const p = client.createProcessInstance({ processDefinitionId: "p" });
+    const settled = p.then(() => "resolved", (e: Error) => e.message);
+    await waitFor(() => gw!.wsConnections() >= 1);
+    await new Promise((r) => setTimeout(r, 150)); // past the 60ms handshake timeout, into backoff
+    client.stopAllWorkers();
+    const r = await Promise.race([settled, new Promise((res) => setTimeout(() => res("pending"), 1000))]);
+    expect(r).toMatch(/client stopped/);
+  });
+
+  it("restarting a worker stopped during subscribe backoff keeps retrying until on Falcon", async () => {
+    gw = await startGateway(0);
+    let calls = 0;
+    const orig = FalconTransport.prototype.subscribe;
+    vi.spyOn(FalconTransport.prototype, "subscribe").mockImplementation(function (this: any, ...a: any[]) {
+      calls += 1;
+      if (calls <= 2) return Promise.reject(new Error("subscribe boom"));
+      return (orig as any).apply(this, a);
+    });
+    client = createCamundaClient({
+      config: { ...cfg(gw, "falcon").config, CAMUNDA_NANO_FALCON_RETRY_BASE_DELAY_MS: 5_000, CAMUNDA_NANO_FALCON_RETRY_MAX_DELAY_MS: 5_000 },
+    });
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => calls >= 1);
+    w.stop();
+    await new Promise((r) => setTimeout(r, 30));
+    await w.start();
+    // The restart re-enters the initializer (not a single subscribe attempt).
+    await waitFor(() => calls >= 2);
+    w.stop();
+    await new Promise((r) => setTimeout(r, 30));
+    await w.start();
+    await waitFor(() => w.activeTransport === "falcon");
+  });
+});
