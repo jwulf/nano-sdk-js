@@ -346,4 +346,22 @@ describe("round-3 review fixes", () => {
     await waitFor(() => w.activeTransport === "rest");
     await waitFor(() => gw!.restActivations() >= 1);
   });
+
+  it("auto mode: a worker stopped during a never-settling subscribe restarts onto Falcon", async () => {
+    gw = await startGateway(0);
+    let calls = 0;
+    const orig = FalconTransport.prototype.subscribe;
+    vi.spyOn(FalconTransport.prototype, "subscribe").mockImplementation(function (this: any, ...a: any[]) {
+      calls += 1;
+      if (calls === 1) return new Promise<void>(() => undefined); // hangs forever
+      return (orig as any).apply(this, a);
+    });
+    client = createCamundaClient(cfg(gw, "auto"));
+    const w = client.createJobWorker({ jobType: "j", jobHandler: async () => undefined });
+    await waitFor(() => calls >= 1);
+    w.stop();
+    await new Promise((r) => setTimeout(r, 30));
+    await w.start();
+    await waitFor(() => calls >= 2 && w.activeTransport === "falcon");
+  });
 });

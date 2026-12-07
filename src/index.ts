@@ -240,6 +240,7 @@ export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
   let downUntil = 0;
   let failures = 0;
   let inflight: Promise<FalconTransport> | null = null;
+  let detecting: Promise<NanoInfo | null> | null = null;
   // The transport being dialled right now (not yet `transport`), so stopping
   // the client can close a handshake still waiting for its welcome.
   let dialing: FalconTransport | null = null;
@@ -332,18 +333,27 @@ export function createCamundaClient(opts?: AnyOpts): NanoCamundaClient {
   const ensure = async (signal?: AbortSignal): Promise<FalconTransport | null> => {
     if (closed || signal?.aborted) return null;
     if (nano === undefined) {
-      nano = forced
-        ? { engine: "nanobpmn", falconPath: "/falcon" }
-        : await detectNano(base, fetch, headers); // NanoAuthError propagates
+      if (forced) nano = { engine: "nanobpmn", falconPath: "/falcon" };
+      else {
+        // Shared across callers; a stopped worker stops waiting on it at once.
+        detecting ??= detectNano(base, fetch, headers) // NanoAuthError propagates
+          .then((n) => { nano = n; return n; })
+          .finally(() => { detecting = null; });
+        await raceAbort(raceAbort(detecting, signal), clientCtl.signal);
+        if (nano === undefined) return null; // aborted while detecting
+      }
     }
-    if (closed) return null;
+    if (closed || signal?.aborted) return null;
     if (!nano) return null;
     if (transport) return transport;
     if (!forced) {
       // Auto mode: one attempt per cooldown window, then REST.
       if (Date.now() < downUntil) return null;
       try {
-        return await dialOnce();
+        // A worker stopped mid-dial must not stay pending on the handshake
+        // (unbounded when connect timeouts are disabled); the dial continues
+        // for any other caller sharing it.
+        return await raceAbort(dialOnce(), signal);
       } catch (e) {
         if (e instanceof NanoAuthError) throw e;
         return null;
@@ -575,7 +585,8 @@ function wrapClient(
               }
               w.bindTransport(t);
               try {
-                await w.startInternal();
+                // Never stay pending on a subscribe once this worker is stopped.
+                await raceAbort(w.startInternal(), signal);
                 if (w.isStopped) return;
                 // stop()+start() raced this attempt: it may have resolved without
                 // subscribing, so retry with the fresh signal instead of
